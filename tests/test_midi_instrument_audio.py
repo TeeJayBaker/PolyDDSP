@@ -79,14 +79,17 @@ def test_midi_scheduler_reports_overflow_instead_of_dropping_releases():
         scheduler.take(0, 64)
 
 
-@pytest.mark.parametrize("debug,channel", [(False, None), (True, None), (True, 1)])
-def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debug, channel):
+@pytest.mark.parametrize("debug,channel,startup_delay", [
+    (False, None, 0), (True, None, 0), (True, 1, 0), (True, None, 2.0),
+])
+def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debug, channel, startup_delay):
     import polyddsp.midi_instrument.live as module
 
     clock = [0.0]
     streams = []
     played = []
     logs = []
+    applied = []
     def now():
         clock[0] += 0.001
         return clock[0]
@@ -106,6 +109,7 @@ def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debu
     class Port:
         def __init__(self, callback): self.callback = callback
         def __enter__(self):
+            clock[0] += startup_delay
             self.callback(SimpleNamespace(type="note_on", channel=0, note=69, velocity=100))
             return self
         def __exit__(self, *exc): pass
@@ -113,6 +117,7 @@ def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debu
         sample_rate, frame_hop, sample_position = 16000, 64, 0
         released = False
         def process(self, size, events):
+            applied.extend(events)
             self.sample_position += size
             return np.full(size, 0.25, dtype=np.float32)
         def release_all(self): self.released = True
@@ -137,6 +142,10 @@ def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debu
     assert stats["output_sample_rate"] == 48000
     assert instrument.released and not streams[0].active
     assert played and all(np.isfinite(audio).all() for audio in played)
+    if channel is None:
+        assert len(applied) == 1 and applied[0].sample == 0
+    else:
+        assert not applied
     if debug:
         status = [details for event, details in logs if event == "status"][-1]
         assert status["midi_received"] == 1

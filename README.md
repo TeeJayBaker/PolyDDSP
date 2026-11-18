@@ -238,16 +238,19 @@ checkpoint:
 polyddsp-midi outputs/<mir-st500-run>/best.pt --soundfont /path/to/voice.sf2 --preset 0 --voices 8
 ```
 
-For monophonic checkpoints, each playback slot gets a separate muted SoundFont
-reference, loudness and timbre features, and streaming state. The model processes
-these voices as a batch through one shared set of trained weights and sums their
-audio. This needs no retraining or checkpoint/config edits. Unused slots stay
-silent; note releases, sustain, pitch bend, and voice stealing retain their usual
-behavior. A full voice bank steals the quietest note, breaking ties by age.
+All checkpoints use one muted SoundFont synth to render the mixed reference.
+Loudness and timbre (`z`) are extracted once from that mix and shared across
+all note voices, matching the polyphonic training path. One shared decoder
+processes the voices as a batch with separate recurrent states; their audio is
+summed before the learned reverb. A mono checkpoint retains its original
+decoder weights and input architecture while playing the requested number of
+notes. This needs no retraining or checkpoint/config edits. Note releases,
+sustain, pitch bend, and voice stealing retain their usual behavior. A full
+voice bank steals the quietest note, breaking ties by age.
 The same `--voices` option is available in `polyddsp-midi-render`. Omitting it
-uses the checkpoint's voice count; checkpoints trained on polyphonic audio keep
-their shared reference-feature path. More playback voices increase CPU/GPU work
-and SoundFont memory use; adjust `--output-gain` if summed chords clip.
+uses the checkpoint's voice count. More playback voices increase decoder and
+synthesis work; reference feature extraction still runs once per block.
+Adjust `--output-gain` if summed chords clip.
 
 For silent output or startup failures, add `--debug`:
 
@@ -285,7 +288,12 @@ Playback defaults to the device sample rate, using a simple streaming linear
 converter when upsampling from the model rate. It rejects downsampling; this
 prototype converter is not intended for final audio-quality evaluation.
 
-At defaults, four control frames are 16 ms of model time. `--device`, `--threads`,
+At defaults, four control frames are 16 ms of model time and the output queue
+holds one block. CPU threading defaults to auto: one thread for mono playback,
+up to four available threads for polyphony. Set `--threads` explicitly to tune
+for your machine. Live MIDI events target the next unrendered audio block, so
+device startup and underruns cannot accumulate a future-event backlog.
+`--device`, `--threads`,
 `--block-frames` and `--buffer-blocks` allow device testing. The live command reports
 worker timings, deadline misses, queue underruns and late MIDI events on exit.
 Buffering, feature response and audio-device latency all contribute to total

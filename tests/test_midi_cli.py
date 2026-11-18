@@ -76,23 +76,25 @@ def test_streaming_rejection_is_clean_and_precedes_playback(monkeypatch, capsys)
     assert "not a verified streaming model" in error and "Traceback" not in error
 
 
-@pytest.mark.parametrize("trained_voices,voices,independent", [
-    (1, None, False), (1, 8, True), (2, 4, False),
+@pytest.mark.parametrize("trained_voices,voices,requested_threads,expected_threads", [
+    (1, None, 0, 1), (1, 8, 0, 4), (2, 4, 0, 4), (1, 8, 1, 1),
 ])
-def test_playback_voice_override_preserves_checkpoint_architecture(monkeypatch, trained_voices, voices, independent):
+def test_playback_voice_override_preserves_checkpoint_architecture(
+    monkeypatch, trained_voices, voices, requested_threads, expected_threads,
+):
     import argparse
     from polyddsp.midi_instrument import _cli, renderer
 
     model = SimpleNamespace(n_voices=trained_voices, sr=16000)
     monkeypatch.setattr("polyddsp.infer.load_run", lambda *a, **kw: (model, None))
     captured = {}
-    def render(kind):
-        def create(soundfont, sample_rate, count, **kwargs):
-            captured.update(kind=kind, voices=count)
-            return SimpleNamespace(close=lambda: None)
-        return create
-    monkeypatch.setattr(renderer, "FluidSynthRenderer", render("mixed"))
-    monkeypatch.setattr(renderer, "IndependentVoiceRenderer", render("independent"))
+    threads = []
+    monkeypatch.setattr(_cli.os, "sched_getaffinity", lambda _: {0, 1, 2, 3}, raising=False)
+    monkeypatch.setattr("torch.set_num_threads", threads.append)
+    def render(soundfont, sample_rate, count, **kwargs):
+        captured.update(voices=count)
+        return SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(renderer, "FluidSynthRenderer", render)
     def instrument(loaded_model, reference, **kwargs):
         assert loaded_model is model and model.n_voices == trained_voices
         captured.update(kwargs)
@@ -100,12 +102,11 @@ def test_playback_voice_override_preserves_checkpoint_architecture(monkeypatch, 
     monkeypatch.setattr("polyddsp.midi_instrument.engine.MidiInstrument", instrument)
     parser = argparse.ArgumentParser()
     _cli.add_model_arguments(parser)
-    args = parser.parse_args(["--ckpt", "best.pt", "--soundfont", "voice.sf2"] +
+    args = parser.parse_args(["--ckpt", "best.pt", "--soundfont", "voice.sf2", "--threads", str(requested_threads)] +
                              ([] if voices is None else ["--voices", str(voices)]))
     _cli.make_instrument(args)
     assert captured["voices"] == (trained_voices if voices is None else voices)
-    assert captured["independent_voices"] is independent
-    assert captured["kind"] == ("independent" if independent else "mixed")
+    assert threads[-1] == expected_threads
 
 
 @pytest.mark.parametrize("voices", [0, -1, 256])

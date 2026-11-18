@@ -75,7 +75,7 @@ def select_midi_port(mido, requested: str | None = None) -> str:
 
 def run_live(
     instrument, *, midi_port: str | None = None, audio_device=None,
-    block_frames: int = 4, output_rate: int | None = None, buffer_blocks: int = 2,
+    block_frames: int = 4, output_rate: int | None = None, buffer_blocks: int = 1,
     channel: int | None = None, seconds: float | None = None,
     debug: bool = False,
 ) -> dict:
@@ -109,6 +109,7 @@ def run_live(
     # Explicit startup silence primes playback while the first control blocks are rendered.
     ring.write(np.zeros(output_size, dtype=np.float32))
     origin = perf_counter()
+    initial_sample = instrument.sample_position
     callback_errors: Queue[Exception] = Queue(maxsize=1)
     device_statuses = 0
     timings = deque(maxlen=4096)
@@ -158,7 +159,7 @@ def run_live(
             worker_ms=timings[-1] if timings else None, block_budget_ms=budget_ms,
             deadline_misses=deadline_misses, device_statuses=device_statuses,
             last_device_status=str(last_device_status) if last_device_status else None,
-            render_clock_lag_ms=(now - origin) * 1000 - instrument.sample_position * 1000 / instrument.sample_rate,
+            render_clock_lag_ms=(now - origin) * 1000 - (instrument.sample_position - initial_sample) * 1000 / instrument.sample_rate,
         )
         if not debug_counts["midi_received"]:
             debug_log("hint", message="No MIDI received. Check the selected input and your controller.")
@@ -183,7 +184,10 @@ def run_live(
                     debug_counts["midi_filtered"] += 1
                     record_message(message, "channel filtered")
                 return
-            sample = max(0, round((perf_counter() - origin) * instrument.sample_rate))
+            # Live input belongs to the next unrendered audio. A wall-clock
+            # timestamp drifts ahead of the model during startup or underruns,
+            # leaving new notes queued behind an ever-growing rendering delay.
+            sample = instrument.sample_position
             event = MidiEvent.from_message(message, sample)
             if event is not None:
                 scheduler.put(event)
@@ -213,6 +217,9 @@ def run_live(
                 samplerate=rate, blocksize=output_size, device=audio_device,
                 channels=1, dtype="float32", latency="low", callback=audio_callback,
             ) as output_stream:
+                origin = perf_counter()
+                next_report = origin + 1.0
+                initial_sample = instrument.sample_position
                 if debug:
                     debug_log("audio stream opened", device=getattr(output_stream, "device", audio_device),
                               sample_rate=rate, block_samples=output_size,
@@ -274,7 +281,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--midi-port")
     parser.add_argument("--audio-device", help="device index or SoundDevice name query")
     parser.add_argument("--output-rate", type=int, help="defaults to the output device's sample rate")
-    parser.add_argument("--buffer-blocks", type=int, default=2)
+    parser.add_argument("--buffer-blocks", type=int, default=1)
     parser.add_argument("--channel", type=int, help="optional zero-based source MIDI channel")
     parser.add_argument("--seconds", type=float, help="optional bounded playback duration")
     parser.add_argument("--debug", action="store_true", help="log MIDI events, signal levels, devices and timing once per second")

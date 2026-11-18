@@ -25,29 +25,23 @@ class MidiInstrument:
     ends, before events at the next block's start, matching feature extraction.
     Reference audio is never included in the returned model output.
 
-    independent_voices batches playback slots as separate monophonic streams:
-    each has its own reference features, GRU, oscillator, noise, and reverb state,
-    while every stream uses the same trained modules. Outputs are summed.
+    All playback voices share loudness and timbre features from one mixed
+    reference, matching the polyphonic training path. The renderer sets the
+    playback voice count without changing the checkpoint's decoder architecture.
     """
 
     def __init__(
         self, model: PolyDDSP, renderer: ReferenceRenderer, *,
         pitch_bend_range: float = 2.0, output_gain: float = 1.0,
         noise_seed: int | None = None,
-        independent_voices: bool = False,
     ) -> None:
         if renderer.sample_rate != model.sr:
             raise ValueError("renderer sample rate must match the model")
-        if independent_voices and (
-            model.n_voices != 1 or not callable(getattr(renderer, "render_voices", None))
-        ):
-            raise ValueError("independent voices require a monophonic model and isolated reference renderer")
         if output_gain < 0 or not np.isfinite(output_gain):
             raise ValueError("output_gain must be finite and nonnegative")
         self.model = model.eval()
         self.renderer = renderer
         self.n_voices = renderer.n_voices
-        self.independent_voices = independent_voices
         self.allocator = VoiceAllocator(renderer, pitch_bend_range=pitch_bend_range)
         self.synth = StreamingSynthesizer.from_model(model, noise_seed=noise_seed).eval()
         self.sample_rate, self.frame_hop = model.sr, model.frame_hop
@@ -55,28 +49,13 @@ class MidiInstrument:
         self.dtype = next(model.decoder.parameters()).dtype
         self.output_gain = output_gain
         self.sample_position = 0
-        self._output_position = 0
-        self._voice_starts: list[int | None] = [None] * self.n_voices
         self._loudness_state = self._z_state = self._synthesis_state = None
         self._finished = self._closed = False
         self.debug = False
         self.last_diagnostics: dict = {}
 
     def _output(self, audio: torch.Tensor) -> np.ndarray:
-        if self.independent_voices:
-            # Unused slots must not add model noise. Gate by output time because
-            # interpolation/FIR buffering delays emission relative to input.
-            positions = torch.arange(audio.shape[-1], device=audio.device) + self._output_position
-            starts = torch.tensor(
-                [start if start is not None else self._output_position + audio.shape[-1]
-                 for start in self._voice_starts],
-                device=audio.device,
-            )
-            audio = audio.masked_fill(positions.unsqueeze(0) < starts.unsqueeze(1), 0).sum(dim=0)
-        else:
-            audio = audio[0]
-        self._output_position += audio.shape[-1]
-        return (audio.detach().cpu().numpy() * self.output_gain).astype(np.float32, copy=False)
+        return (audio[0].detach().cpu().numpy() * self.output_gain).astype(np.float32, copy=False)
 
     @torch.no_grad()
     def process(self, samples: int, events: Iterable[MidiEvent] = ()) -> np.ndarray:
@@ -95,23 +74,14 @@ class MidiInstrument:
         while self.sample_position < end:
             while event_index < len(events) and events[event_index].sample == self.sample_position:
                 self.allocator.handle(events[event_index])
-                if self.independent_voices:
-                    for slot, voice in enumerate(self.allocator.voices):
-                        if voice is not None and self._voice_starts[slot] is None:
-                            self._voice_starts[slot] = self.sample_position
                 event_index += 1
             next_event = events[event_index].sample if event_index < len(events) else end
             next_frame = (self.sample_position // self.frame_hop + 1) * self.frame_hop
             stop = min(next_event, next_frame, end)
             length = stop - self.sample_position
-            if self.independent_voices:
-                segment = np.asarray(self.renderer.render_voices(length), dtype=np.float32)
-                expected_shape = (self.n_voices, length)
-            else:
-                segment = np.asarray(self.renderer.render(length), dtype=np.float32)
-                expected_shape = (length,)
-            if segment.shape != expected_shape or not np.isfinite(segment).all():
-                raise RuntimeError("reference renderer must return finite audio of the requested shape")
+            segment = np.asarray(self.renderer.render(length), dtype=np.float32)
+            if segment.shape != (length,) or not np.isfinite(segment).all():
+                raise RuntimeError("reference renderer must return finite mono audio of the requested length")
             audio_parts.append(segment)
             self.sample_position = stop
             if stop % self.frame_hop == 0:
@@ -119,9 +89,7 @@ class MidiInstrument:
                 pitch_frames.append(pitch)
                 velocity_frames.append(velocity)
         reference = np.concatenate(audio_parts, axis=-1)
-        audio = torch.from_numpy(reference).to(device=self.device, dtype=self.dtype)
-        if not self.independent_voices:
-            audio = audio.unsqueeze(0)
+        audio = torch.from_numpy(reference).to(device=self.device, dtype=self.dtype).unsqueeze(0)
         loudness, self._loudness_state = self.model.loudness.stream(audio, self._loudness_state)
         z = None
         if self.model.use_z:
@@ -129,12 +97,8 @@ class MidiInstrument:
         if pitch_frames:
             pitch = torch.from_numpy(np.stack(pitch_frames, axis=1)).to(device=self.device, dtype=self.dtype).unsqueeze(0)
             velocity = torch.from_numpy(np.stack(velocity_frames, axis=1)).to(device=self.device, dtype=self.dtype).unsqueeze(0)
-            if self.independent_voices:
-                pitch = pitch.transpose(0, 1)
-                velocity = velocity.transpose(0, 1)
         else:
-            shape = (self.n_voices, 1, 0) if self.independent_voices else (1, self.n_voices, 0)
-            pitch = audio.new_empty(shape)
+            pitch = audio.new_empty(1, self.n_voices, 0)
             velocity = torch.empty_like(pitch)
         if pitch.shape[-1] != loudness.shape[-1] or (z is not None and z.shape[1] != pitch.shape[-1]):
             raise RuntimeError("reference features and MIDI controls lost frame alignment")
