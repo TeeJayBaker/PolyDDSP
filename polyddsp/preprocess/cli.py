@@ -150,6 +150,7 @@ def _precompute_file(audio_path: Path, options: PreprocessOptions, model, device
             options.n_voices,
             dataset_root=options.root,
             midi_glob=options.midi_glob,
+            file_glob=options.file_glob,
             apply_sustain=options.apply_sustain,
             pitch_bend_range=options.pitch_bend_range,
             min_freq=options.min_freq,
@@ -210,6 +211,7 @@ def _parallel_results(files: list[Path], options: PreprocessOptions, suffix: str
                 audio_path,
                 dataset_root=options.root,
                 midi_glob=options.midi_glob,
+                file_glob=options.file_glob,
             )
             if not midi_path.is_file():
                 raise FileNotFoundError(f"ground-truth MIDI file does not exist: {midi_path}")

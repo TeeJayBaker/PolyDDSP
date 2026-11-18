@@ -48,6 +48,60 @@ def _load_bp_cache_cached(path_str: str) -> dict[str, object]:
     return torch.load(path_str, map_location="cpu", weights_only=True)
 
 
+def select_strongest_voices(
+    pitch: torch.Tensor, velocity: torch.Tensor, n_voices: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the strongest active notes per frame, preserving retained slot IDs.
+
+    Ties favor the lower source slot. Selection can interrupt a note and restore
+    it later. Process the full recording before cropping so crop boundaries do
+    not change the allocation. Source cache tensors are never modified.
+    """
+    if pitch.ndim != 2 or velocity.shape != pitch.shape:
+        raise ValueError("pitch and velocity must have matching (voices, frames) shapes")
+    if (
+        not isinstance(n_voices, int) or isinstance(n_voices, bool)
+        or not 1 <= n_voices <= pitch.shape[0]
+    ):
+        raise ValueError("n_voices must be an integer between 1 and the cached voice count")
+    if n_voices == pitch.shape[0]:
+        return pitch, velocity
+
+    count = pitch.shape[1]
+    selected_pitch = pitch.new_zeros(n_voices, count)
+    selected_velocity = velocity.new_zeros(n_voices, count)
+    if count == 0:
+        return selected_pitch, selected_velocity
+
+    active = pitch > 0
+    scores = velocity.masked_fill(~active, -torch.inf)
+    strongest = torch.argsort(scores, dim=0, descending=True, stable=True)[:n_voices]
+    selected = torch.zeros_like(active).scatter_(0, strongest, True) & active
+    changes = (selected[:, 1:] != selected[:, :-1]).any(dim=0)
+    boundaries = [0, *((changes.nonzero().flatten() + 1).tolist()), count]
+    assignments: dict[int, int] = {}
+    for start, end in zip(boundaries, boundaries[1:]):
+        sources = selected[:, start].nonzero().flatten().tolist()
+        assignments = {source: slot for source, slot in assignments.items() if source in sources}
+        free = iter(sorted(set(range(n_voices)) - set(assignments.values())))
+        for source in sources:
+            if source not in assignments:
+                assignments[source] = next(free)
+        if assignments:
+            source_indices = list(assignments)
+            slots = list(assignments.values())
+            selected_pitch[slots, start:end] = pitch[source_indices, start:end]
+            selected_velocity[slots, start:end] = velocity[source_indices, start:end]
+    return selected_pitch, selected_velocity
+
+
+@functools.lru_cache(maxsize=64)
+def _load_selected_pitch_cache(path_str: str, n_voices: int) -> dict[str, object]:
+    blob = _load_bp_cache_cached(path_str)
+    pitch, velocity = select_strongest_voices(blob["pitch"], blob["velocity"], n_voices)
+    return {**blob, "pitch": pitch, "velocity": velocity}
+
+
 def _random_window_with_start(
     audio: torch.Tensor, n_samples: int, rng: random.Random
 ) -> tuple[torch.Tensor, int]:
@@ -74,6 +128,7 @@ class RawAudioDataset(Dataset):
         pitch_cache_root: str | None = None,
         f0_hop: int = 64,
         n_voices: int | None = None,
+        max_voices: int | None = None,
     ) -> None:
         self.root = Path(root)
         self.sample_rate = sample_rate
@@ -83,6 +138,15 @@ class RawAudioDataset(Dataset):
         self.split = split
         self.f0_hop = f0_hop
         self.n_voices = n_voices
+        self.max_voices = max_voices
+        if max_voices is not None:
+            if (
+                not isinstance(max_voices, int) or isinstance(max_voices, bool)
+                or n_voices is None or not 1 <= max_voices <= n_voices
+            ):
+                raise ValueError("max_voices must be an integer between 1 and the cached voice count")
+            if pitch_cache_kind is None:
+                raise ValueError("max_voices requires a pitch cache")
 
         self.pitch_cache_kind = pitch_cache_kind
         self.pitch_cache_source = pitch_cache_source
@@ -169,7 +233,11 @@ class RawAudioDataset(Dataset):
             root=self.root,
             output_dir=self.pitch_cache_root,
         )
-        blob = _load_bp_cache_cached(str(cache))
+        blob = (
+            _load_selected_pitch_cache(str(cache), self.max_voices)
+            if self.max_voices is not None and self.max_voices != self.n_voices
+            else _load_bp_cache_cached(str(cache))
+        )
         cached_source = blob.get("pitch_cache_source")
         if (
             cached_source is not None

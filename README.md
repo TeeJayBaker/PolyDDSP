@@ -230,6 +230,45 @@ Use `--list-midi-ports` or `--list-audio-devices` without a model or SoundFont t
 list devices, and `--audio-device 0` to choose an output. The existing
 `polyddsp-midi-live --ckpt ...` spelling remains available. Stop with Ctrl-C.
 
+Use `--voices` to choose playback polyphony independently of the trained voice
+count. For example, play an eight-note instrument from a monophonic MIR-ST500
+checkpoint:
+
+```bash
+polyddsp-midi outputs/<mir-st500-run>/best.pt --soundfont /path/to/voice.sf2 --preset 0 --voices 8
+```
+
+For monophonic checkpoints, each playback slot gets a separate muted SoundFont
+reference, loudness and timbre features, and streaming state. The model processes
+these voices as a batch through one shared set of trained weights and sums their
+audio. This needs no retraining or checkpoint/config edits. Unused slots stay
+silent; note releases, sustain, pitch bend, and voice stealing retain their usual
+behavior. A full voice bank steals the quietest note, breaking ties by age.
+The same `--voices` option is available in `polyddsp-midi-render`. Omitting it
+uses the checkpoint's voice count; checkpoints trained on polyphonic audio keep
+their shared reference-feature path. More playback voices increase CPU/GPU work
+and SoundFont memory use; adjust `--output-gain` if summed chords clip.
+
+For silent output or startup failures, add `--debug`:
+
+```bash
+polyddsp-midi outputs/<run>/best.pt --soundfont /path/to/guitar.sf2 --preset 0 --debug
+```
+
+Debug output includes the checkpoint's saved scales, the SoundFont bank/preset,
+selected devices and output latency, incoming/filtered MIDI events, active notes,
+reference and model signal levels, loudness and `z` measurements, audio callbacks,
+underruns and worker timing. It prints summaries once per second to stderr and
+preserves full tracebacks on failure. Debug measurements add processing overhead;
+use normal playback for timing evaluation. Audio callbacks do not print logs.
+
+The preset must exist in your SoundFont. If preset 24 is missing, list the presets
+by opening the file in the FluidSynth CLI and typing `inst 1`, then pass the listed
+bank and preset via `--bank` and `--preset`. For macOS/Homebrew library discovery
+failures, set `export HOMEBREW_PREFIX="$(brew --prefix)"` in the same terminal and
+use `uv run --extra midi polyddsp-midi ...`. The command reports the underlying
+Python import or library-loading error.
+
 Live input supports note on/off, sustain, pitch bend, modulation, volume, pan,
 expression, all-notes-off and all-sound-off. `--channel` optionally selects a
 zero-based source channel. Program/bank changes are ignored to keep the reference
@@ -271,18 +310,50 @@ Start from the committed template:
 cp configs/local/example.yaml configs/local/default.yaml
 ```
 
-Edit that local file once, then use the committed training profiles:
+Edit that local file once, then select an experiment:
 
 ```bash
-polyddsp-train train_profile=guitarset
-polyddsp-train train_profile=gaps
-polyddsp-train train_profile=maestro
+polyddsp-train experiment=guitarset
+polyddsp-train experiment=gaps
+polyddsp-train experiment=maestro
+polyddsp-train experiment=mir-st500
 ```
 
-The profiles in `configs/train_profile/` contain portable experiment and
-training settings; they do not select a pitch-cache source. Normal Hydra
-overrides still work, for example
-`polyddsp-train train_profile=maestro train.steps=50000`.
+Each file in `configs/experiment/` contains the dataset, model, and training
+preset together. Shared training defaults come from `configs/config.yaml`;
+the experiment overrides them after machine-local settings are loaded.
+MIR-ST500 and JMemes select their supplied MIDI with
+`run.pitch_cache_source: ground-truth`. Preprocessing defaults to the same
+source as training. Command-line overrides still take precedence, for example
+`polyddsp-train experiment=maestro train.steps=50000`.
+The separate `train_profile` selector has been removed.
+
+JMemes can train on fewer voices using its existing pitch caches:
+
+```bash
+polyddsp-train experiment=jmemes experiment.dataset.n_voices=10
+```
+
+`experiment.dataset.pitch_cache_voices=16` identifies the source cache allocation;
+`experiment.dataset.n_voices` sets the number of model voices. At each frame,
+the dataset retains the strongest active cached notes by velocity, preserving
+the output slots of notes that remain selected. Ties favor the lower source
+slot. Selection happens over the full recording before cropping and applies to
+training and validation. A note can be interrupted and return when it ranks in
+the strongest set again. The original audio remains the reconstruction target.
+To select from existing 64-voice caches, also set
+`experiment.dataset.pitch_cache_voices=64`. The selected count must be between
+one and the cached count; notes already lost during preprocessing cannot be
+recovered. Preprocessing continues to use the cache voice count, so changing
+the training selection does not require regenerating caches. Defaults retain
+all 16 voices. Checkpoint loading restores the selected model voice count.
+
+For MIR-ST500, preprocessing and training use the same experiment file:
+
+```bash
+polyddsp-preprocess experiment=mir-st500
+polyddsp-train experiment=mir-st500
+```
 
 ```bash
 # 1. Transcribe the dataset to a pitch cache. Required before training.
@@ -298,21 +369,23 @@ python -m polyddsp.eval experiment=guitarset ckpt=outputs/<run>/best.pt
 polyddsp-infer --ckpt outputs/<run>/best.pt --input clip.wav --out resynth.wav
 ```
 
-Training uses one device. It defaults to `device=auto`, which selects CUDA when
-available and CPU otherwise. Select a GPU explicitly with, for example,
+Training uses one device, selected by `run.devices.<experiment>` in your local
+config, falling back to `auto` (CUDA when available, CPU otherwise).
+Select a GPU explicitly with, for example,
 `polyddsp-train experiment=guitarset device=cuda:1`; use `device=cpu` to force CPU.
 As usual, CUDA indices refer to the devices visible through `CUDA_VISIBLE_DEVICES`.
 
-The experimental warmup can gate z conditioning and synthesized noise
-independently. Noise warmup follows the z warmup timing by default, so this
-enables both with a 40% blocked phase and a 10% ramp:
+The latent timbre stream (`z`) and synthesized noise waveform have independent
+warmup schedules. Both are enabled by default with a 40% blocked phase and a
+10% ramp. Changing one does not change the other; for example, this disables z
+warmup while keeping noise warmup enabled:
 
 ```bash
-polyddsp-train train_profile=guitarset train.z_warmup.enabled=true
+polyddsp-train experiment=guitarset train.z_warmup.enabled=false
 ```
 
-Override `train.noise_warmup.enabled`, `block_pct`, or `ramp_pct` to separate
-the schedules. `noise_scale=0` is applied to the final noise waveform, giving
+Override `train.noise_warmup.enabled`, `block_pct`, or `ramp_pct` to configure
+noise warmup separately. `noise_scale=0` is applied to the final noise waveform, giving
 the noise branch zero output and zero reconstruction gradient. TensorBoard logs
 both schedules as `train/z_scale` and `train/noise_scale`.
 
@@ -392,7 +465,8 @@ polyddsp-train experiment=guitarset run.pitch_cache_source=neutone-amt-nonstream
 ```
 
 Pass the same source override when evaluating. `run.pitch_cache_source` defaults
-to `basic-pitch`; selecting `neutone-amt-nonstreaming` uses the
+to `basic-pitch` unless the local or experiment config selects another source;
+MIR-ST500 and JMemes select `ground-truth`. Selecting `neutone-amt-nonstreaming` uses the
 `neutone_nonstreaming_v6_sr16000_hop64` suffix for this configuration. All three
 options use the existing `cached_basic_pitch` model input, which reads the shared
 pitch/velocity tensor format. New caches also record their source internally;
@@ -406,11 +480,16 @@ Ground-truth caches use `run.pitch_cache_source=ground-truth` and the suffix
 polyddsp-preprocess experiment=maestro model=ground-truth
 ```
 
-Each audio file is paired with the unique MIDI file having the same filename
-stem among files selected by `midi_glob`. Both globs are evaluated beneath the
-same dataset root, but independently: `file_glob` selects audio and `midi_glob`
-selects MIDI. For GAPS, point `data_root` at the GAPS directory and use globs
-such as `audio/*wc.wav` and `midi/*.mid`.
+Each audio file is paired with the unique MIDI file whose filename wildcard
+text matches. Both globs are evaluated beneath the same dataset root:
+`file_glob` selects audio and `midi_glob` selects MIDI. Fixed filename prefixes,
+suffixes, and extensions are excluded from the pairing ID. For example,
+`Vocals/*_vocal.wav` and `MIDI/*.mid` pair `100_vocal.wav` with `100.mid`.
+Only wildcards in the filename stem contribute to the ID; wildcard directories
+select where to search. Multiple wildcard captures are concatenated in order.
+Missing or ambiguous MIDI matches raise an error. Audio filenames and cache
+paths retain their original names. For GAPS, use corresponding patterns such
+as `audio/*wc.wav` and `midi/*wc.mid`.
 Ground-truth
 preprocessing applies sustain pedal, normalized note velocity, and track pitch
 bends (default full-scale range: `pitch_bend_range=2.0` semitones). Disable pedal

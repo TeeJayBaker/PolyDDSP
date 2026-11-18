@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import fnmatch
 from functools import lru_cache
 from pathlib import Path
+import re
 
 import soundfile as sf
 import torch
@@ -32,12 +34,43 @@ def _pairing_key(path: Path) -> str:
 
 
 @lru_cache(maxsize=None)
-def _midi_files_by_key(search_root: Path, midi_glob: str) -> dict[str, tuple[Path, ...]]:
+def _glob_key_pattern(pattern: str) -> re.Pattern:
+    """Capture wildcard text in the filename stem, excluding fixed glob text."""
+    stem_pattern = Path(pattern).stem
+    parts = []
+    end = 0
+    for token in re.finditer(r"\*+|\?|\[!?\]?[^\]]*\]", stem_pattern):
+        parts.append(re.escape(stem_pattern[end:token.start()]))
+        value = token.group()
+        # fnmatch's wrapper is (?s:...)\\Z; retain its character-class rules.
+        expression = ".*" if value.startswith("*") else fnmatch.translate(value)[4:-3]
+        parts.append(f"({expression})")
+        end = token.end()
+    parts.append(re.escape(stem_pattern[end:]))
+    return re.compile("".join(parts), re.DOTALL)
+
+
+def _glob_pairing_key(path: Path, pattern: str) -> str:
+    match = _glob_key_pattern(pattern).fullmatch(path.stem)
+    if match is None:
+        raise ValueError(f"filename {path.name!r} does not match glob {pattern!r}")
+    if not match.groups():
+        return _pairing_key(path)
+    # Keep existing GuitarSet/GAPS normalization for older naming conventions.
+    key = "".join(match.groups())
+    return _pairing_key(Path(key + path.suffix))
+
+
+@lru_cache(maxsize=None)
+def _midi_files_by_key(
+    search_root: Path, midi_glob: str, use_glob_keys: bool = False,
+) -> dict[str, tuple[Path, ...]]:
     """Index the configured MIDI set once per process by recording ID."""
     matches: dict[str, list[Path]] = {}
     for path in sorted(search_root.glob(midi_glob)):
         if path.is_file():
-            matches.setdefault(_pairing_key(path), []).append(path)
+            key = _glob_pairing_key(path, midi_glob) if use_glob_keys else _pairing_key(path)
+            matches.setdefault(key, []).append(path)
     return {key: tuple(paths) for key, paths in matches.items()}
 
 
@@ -46,11 +79,12 @@ def midi_path_for(
     *,
     dataset_root: Path,
     midi_glob: str = "**/*.midi",
+    file_glob: str | None = None,
 ) -> Path:
     """Find the unique configured MIDI file corresponding to an audio file."""
     search_root = dataset_root.resolve()
-    key = _pairing_key(audio_path)
-    matches = _midi_files_by_key(search_root, midi_glob).get(key, ())
+    key = _glob_pairing_key(audio_path, file_glob) if file_glob else _pairing_key(audio_path)
+    matches = _midi_files_by_key(search_root, midi_glob, file_glob is not None).get(key, ())
     if not matches:
         # Three files in the original GAPS release use this suffix, which does
         # not match a glob ending in ``*wc.mid``. Search for those exact names
@@ -188,6 +222,7 @@ def precompute_one(
     *,
     dataset_root: Path,
     midi_glob: str = "**/*.midi",
+    file_glob: str | None = None,
     apply_sustain: bool = True,
     pitch_bend_range: float = 2.0,
     min_freq: float | None = None,
@@ -197,6 +232,7 @@ def precompute_one(
     """Convert the MIDI paired with one audio file and write its cache."""
     midi_path = midi_path_for(
         audio_path, dataset_root=dataset_root, midi_glob=midi_glob,
+        file_glob=file_glob,
     )
     if not midi_path.is_file():
         raise FileNotFoundError(f"ground-truth MIDI file does not exist: {midi_path}")

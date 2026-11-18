@@ -21,6 +21,66 @@ class ReferenceRenderer(Protocol):
     def close(self) -> None: ...
 
 
+class IndependentVoiceRenderer:
+    """One isolated reference synth per playback slot, with synchronized clocks.
+
+    Separate synths retain each note's release audio without mixing it into
+    another voice's loudness or timbre features. No audio devices are opened.
+    """
+
+    def __init__(
+        self, soundfont: str | Path, sample_rate: int, n_voices: int, **kwargs,
+    ) -> None:
+        if type(n_voices) is not int or not 1 <= n_voices <= 255:
+            raise ValueError("n_voices must be an integer in [1, 255]")
+        self.sample_rate, self.n_voices = sample_rate, n_voices
+        self._renderers: list[FluidSynthRenderer] = []
+        self._closed = False
+        try:
+            for _ in range(n_voices):
+                self._renderers.append(FluidSynthRenderer(soundfont, sample_rate, 1, **kwargs))
+        except Exception:
+            self.close()
+            raise
+
+    def _voice(self, slot: int) -> FluidSynthRenderer:
+        if self._closed:
+            raise RuntimeError("renderer is closed")
+        if not 0 <= slot < self.n_voices:
+            raise ValueError("voice slot is outside the configured renderer")
+        return self._renderers[slot]
+
+    def note_on(self, slot: int, note: int, velocity: int) -> None:
+        self._voice(slot).note_on(0, note, velocity)
+
+    def note_off(self, slot: int, note: int) -> None:
+        self._voice(slot).note_off(0, note)
+
+    def stop(self, slot: int) -> None:
+        self._voice(slot).stop(0)
+
+    def pitch_bend(self, slot: int, value: int) -> None:
+        self._voice(slot).pitch_bend(0, value)
+
+    def control_change(self, slot: int, control: int, value: int) -> None:
+        self._voice(slot).control_change(0, control, value)
+
+    def render_voices(self, samples: int) -> np.ndarray:
+        """Return (voices, samples) audio, preserving each reference's release."""
+        if self._closed:
+            raise RuntimeError("renderer is closed")
+        return np.stack([renderer.render(samples) for renderer in self._renderers])
+
+    def render(self, samples: int) -> np.ndarray:
+        return self.render_voices(samples).sum(axis=0)
+
+    def close(self) -> None:
+        if not self._closed:
+            for renderer in self._renderers:
+                renderer.close()
+            self._closed = True
+
+
 class FluidSynthRenderer:
     """Render a fixed SF2 preset into normalized mono samples at the model rate.
 
@@ -47,8 +107,10 @@ class FluidSynthRenderer:
             fluidsynth = import_module("fluidsynth")
         except (ImportError, OSError) as exc:
             raise RuntimeError(
-                "FluidSynth is unavailable. Install the native FluidSynth library and "
-                "run `uv sync --extra midi`. The Python binding alone does not include the native library."
+                f"Python could not load FluidSynth: {type(exc).__name__}: {exc}. "
+                "Use `uv run --extra midi polyddsp-midi ...` to include the Python binding. "
+                "The native FluidSynth library must also be installed. On macOS/Homebrew, "
+                'try `export HOMEBREW_PREFIX="$(brew --prefix)"` in the same terminal.'
             ) from exc
         self.sample_rate, self.n_voices = sample_rate, n_voices
         self._channels = [slot if slot < 9 else slot + 1 for slot in range(n_voices)]
@@ -63,7 +125,11 @@ class FluidSynthRenderer:
                 raise RuntimeError(f"FluidSynth could not load SoundFont: {soundfont}")
             for channel in self._channels:
                 if self._synth.program_select(channel, sfid, bank, preset) < 0:
-                    raise RuntimeError(f"SoundFont has no selectable bank {bank}, preset {preset}")
+                    raise RuntimeError(
+                        f"SoundFont has no selectable bank {bank}, preset {preset}. "
+                        "Choose --bank and --preset from its preset list. The default 24 assumes "
+                        "General MIDI; dedicated instrument SoundFonts often use --preset 0."
+                    )
                 # RPN 0 configures bend sensitivity, keeping renderer and Hz controls consistent.
                 for control, value in ((101, 0), (100, 0), (6, int(pitch_bend_range)),
                                        (38, round((pitch_bend_range % 1) * 100)), (101, 127), (100, 127)):

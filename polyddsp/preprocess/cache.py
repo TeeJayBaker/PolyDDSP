@@ -84,7 +84,9 @@ def resolve_pitch_cache(
     # Local imports avoid a cycle: backends use this module to write caches.
     from polyddsp.preprocess import basic_pitch, ground_truth, neutone_amt
 
-    n_voices = cfg.experiment.model.n_voices
+    n_voices = cfg.experiment.get("dataset", {}).get(
+        "pitch_cache_voices", cfg.experiment.model.n_voices,
+    )
     sample_rate = cfg.model.sr
     hop = cfg.model.frame_hop
     if source == "basic-pitch":

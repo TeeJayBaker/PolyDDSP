@@ -107,7 +107,7 @@ def test_preprocess_hydra_config_uses_experiment_values(
             "files_per_task=2",
         ])
     options = preprocess_options_from_cfg(cfg)
-    assert not {"train", "optim", "schedule", "tensorboard", "ckpt", "preprocess"} & set(cfg)
+    assert not {"optim", "schedule", "tensorboard", "ckpt", "preprocess"} & set(cfg)
     assert options.root == audio_root
     assert options.output_dir == cache_root
     assert options.file_glob == file_glob
@@ -192,29 +192,29 @@ def test_ground_truth_preprocess_config_has_midi_controls(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "profile,experiment,dataset_suffix,steps,device_key,voices,prompt",
+    "experiment,dataset_suffix,steps,device_key,voices,prompt",
     [
         (
-            "guitarset", "guitarset", "guitarset/audio_mono-pickup_mix",
+            "guitarset", "guitarset/audio_mono-pickup_mix",
             10_000, "guitarset", 6, "solo acoustic guitar",
         ),
         (
-            "gaps", "gaps", "gaps",
+            "gaps", "gaps",
             10_000, "gaps", 6, "solo classical guitar",
         ),
         (
-            "maestro", "maestro", "MAESTRO/maestro-v3.0.0",
+            "maestro", "MAESTRO/maestro-v3.0.0",
             20_000, "maestro", 10, "solo grand piano",
         ),
     ],
 )
-def test_training_profile_uses_local_machine_roots(
-    profile, experiment, dataset_suffix, steps, device_key, voices, prompt,
+def test_experiment_includes_training_preset_and_local_machine_roots(
+    experiment, dataset_suffix, steps, device_key, voices, prompt,
 ):
     config_dir = Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
         cfg = compose(config_name="config", overrides=[
-            f"train_profile={profile}",
+            f"experiment={experiment}",
             "run.pitch_cache_source=ground-truth",
         ])
     assert cfg.experiment.name == experiment
@@ -230,6 +230,75 @@ def test_training_profile_uses_local_machine_roots(
     assert cfg.train.batch_size == 2
     assert cfg.train.eval_cheap_every == 500
     assert cfg.train.eval_full_every == 1_000_000
+
+
+@pytest.mark.parametrize("experiment", ["guitarset", "gaps", "maestro", "mir-st500", "jmemes"])
+def test_single_experiment_selects_matching_preprocessing_and_training(experiment):
+    config_dir = Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        train = compose(config_name="config", overrides=[f"experiment={experiment}"])
+        pre = compose(config_name="preprocess", overrides=[f"experiment={experiment}"])
+    assert pre.model == train.experiment.dataset.pitch_cache_source
+    assert Path(pre.output_dir) == Path(train.experiment.dataset.pitch_cache_root)
+    assert pre.n_voices == train.experiment.model.n_voices
+    assert train.train.batch_size == 2
+    if experiment in {"mir-st500", "jmemes"}:
+        # Dataset defaults override the machine's generic Neutone preference.
+        assert pre.model == "ground-truth"
+        assert preprocess_options_from_cfg(pre).backend == "ground-truth"
+
+
+def test_unified_experiment_cli_overrides_and_no_local_config():
+    config_dir = Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        bare = compose(config_name="config", overrides=["~local", "experiment=mir-st500"])
+        overridden = compose(config_name="config", overrides=[
+            "experiment=mir-st500", "train.steps=123", "train.batch_size=4",
+            "device=cpu", "run.pitch_cache_source=basic-pitch",
+        ])
+        pre = compose(config_name="preprocess", overrides=[
+            "experiment=mir-st500", "run.pitch_cache_source=basic-pitch",
+        ])
+    assert bare.device == "auto"
+    assert bare.experiment.dataset.pitch_cache_source == "ground-truth"
+    assert bare.train.steps == 10000
+    assert overridden.train.steps == 123
+    assert overridden.train.batch_size == 4
+    assert overridden.device == "cpu"
+    assert overridden.experiment.dataset.pitch_cache_source == pre.model == "basic-pitch"
+    assert Path(overridden.experiment.dataset.pitch_cache_root) == Path(pre.output_dir)
+
+
+def test_jmemes_selected_voice_count_reuses_larger_cache_and_saved_model_config():
+    from polyddsp.model.polyddsp import PolyDDSP
+
+    config_dir = Path(__file__).resolve().parents[1] / "configs"
+    overrides = ["experiment=jmemes", "experiment.dataset.n_voices=10"]
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        train = compose(config_name="config", overrides=overrides)
+        pre = compose(config_name="preprocess", overrides=overrides)
+        wider_cache = compose(config_name="config", overrides=[
+            *overrides, "experiment.dataset.pitch_cache_voices=64",
+        ])
+    assert train.experiment.model.n_voices == 10
+    assert pre.n_voices == 16
+    assert resolve_pitch_cache(train, "ground-truth") == (
+        "ground-truth", "ground_truth_v16_sr16000_hop64", 16,
+    )
+    assert resolve_pitch_cache(wider_cache, "ground-truth") == (
+        "ground-truth", "ground_truth_v64_sr16000_hop64", 64,
+    )
+    # Rebuilding a saved run must use ten model voices, not the cache's sixteen.
+    train.model.gru_hidden = train.model.mlp_hidden = 8
+    train.model.mlp_layers = 1
+    saved = OmegaConf.create(OmegaConf.to_yaml(train))
+    model = PolyDDSP.from_cfg(saved)
+    assert model.n_voices == model.pitch_encoder.n_voices == 10
+    pitch, velocity = torch.full((1, 10, 4), 220.), torch.full((1, 10, 4), .5)
+    with torch.no_grad():
+        audio, _ = model(torch.zeros(1, 256), pitch=pitch, velocity=velocity)
+    assert audio.shape == (1, 256)
+    assert torch.isfinite(audio).all()
 
 
 def test_missing_neutone_cache_suggests_matching_preprocessing(tmp_path):

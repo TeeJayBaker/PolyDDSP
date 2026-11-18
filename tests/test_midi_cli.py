@@ -28,7 +28,8 @@ def test_unavailable_requested_port_reports_available_inputs():
         live.select_midi_port(SimpleNamespace(get_input_names=lambda: ["Keyboard A"]), "Keyboard B")
 
 
-def test_positional_model_and_soundfont_start_playback(monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_positional_model_and_soundfont_start_playback(monkeypatch, debug):
     calls = {}
     class Instrument:
         def __enter__(self): return self
@@ -41,10 +42,11 @@ def test_positional_model_and_soundfont_start_playback(monkeypatch):
         return {}
     monkeypatch.setattr(live, "make_instrument", make)
     monkeypatch.setattr(live, "run_live", run)
-    live.main(["run/best.pt", "--soundfont", "guitar.sf2"])
+    live.main(["run/best.pt", "--soundfont", "guitar.sf2"] + (["--debug"] if debug else []))
     assert calls["ckpt"] == "run/best.pt" and calls["soundfont"] == "guitar.sf2"
     assert calls["playback"]["midi_port"] is None
     assert calls["playback"]["audio_device"] is None
+    assert calls["playback"]["debug"] is debug
     assert calls["closed"]
 
 
@@ -72,3 +74,44 @@ def test_streaming_rejection_is_clean_and_precedes_playback(monkeypatch, capsys)
     assert exc.value.code == 2
     error = capsys.readouterr().err
     assert "not a verified streaming model" in error and "Traceback" not in error
+
+
+@pytest.mark.parametrize("trained_voices,voices,independent", [
+    (1, None, False), (1, 8, True), (2, 4, False),
+])
+def test_playback_voice_override_preserves_checkpoint_architecture(monkeypatch, trained_voices, voices, independent):
+    import argparse
+    from polyddsp.midi_instrument import _cli, renderer
+
+    model = SimpleNamespace(n_voices=trained_voices, sr=16000)
+    monkeypatch.setattr("polyddsp.infer.load_run", lambda *a, **kw: (model, None))
+    captured = {}
+    def render(kind):
+        def create(soundfont, sample_rate, count, **kwargs):
+            captured.update(kind=kind, voices=count)
+            return SimpleNamespace(close=lambda: None)
+        return create
+    monkeypatch.setattr(renderer, "FluidSynthRenderer", render("mixed"))
+    monkeypatch.setattr(renderer, "IndependentVoiceRenderer", render("independent"))
+    def instrument(loaded_model, reference, **kwargs):
+        assert loaded_model is model and model.n_voices == trained_voices
+        captured.update(kwargs)
+        return captured
+    monkeypatch.setattr("polyddsp.midi_instrument.engine.MidiInstrument", instrument)
+    parser = argparse.ArgumentParser()
+    _cli.add_model_arguments(parser)
+    args = parser.parse_args(["--ckpt", "best.pt", "--soundfont", "voice.sf2"] +
+                             ([] if voices is None else ["--voices", str(voices)]))
+    _cli.make_instrument(args)
+    assert captured["voices"] == (trained_voices if voices is None else voices)
+    assert captured["independent_voices"] is independent
+    assert captured["kind"] == ("independent" if independent else "mixed")
+
+
+@pytest.mark.parametrize("voices", [0, -1, 256])
+def test_invalid_voice_override_rejected_before_loading(monkeypatch, voices, capsys):
+    monkeypatch.setattr("polyddsp.infer.load_run", lambda *a, **kw: pytest.fail("must validate before loading"))
+    with pytest.raises(SystemExit) as error:
+        live.main(["best.pt", "--soundfont", "voice.sf2", "--voices", str(voices)])
+    assert error.value.code == 2
+    assert "voices must be" in capsys.readouterr().err

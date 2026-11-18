@@ -79,12 +79,14 @@ def test_midi_scheduler_reports_overflow_instead_of_dropping_releases():
         scheduler.take(0, 64)
 
 
-def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch):
+@pytest.mark.parametrize("debug,channel", [(False, None), (True, None), (True, 1)])
+def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch, debug, channel):
     import polyddsp.midi_instrument.live as module
 
     clock = [0.0]
     streams = []
     played = []
+    logs = []
     def now():
         clock[0] += 0.001
         return clock[0]
@@ -96,8 +98,10 @@ def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch):
         def __enter__(self): self.active = True; return self
         def __exit__(self, *exc): self.active = False
         def play(self):
+            log_count = len(logs)
             output = np.empty((self.kwargs["blocksize"], 1), dtype=np.float32)
             self.kwargs["callback"](output, len(output), None, False)
+            assert len(logs) == log_count  # no logging from the audio callback
             played.append(output)
     class Port:
         def __init__(self, callback): self.callback = callback
@@ -126,9 +130,29 @@ def test_live_runtime_uses_worker_and_cleans_up_mocked_devices(monkeypatch):
     monkeypatch.setattr(module, "optional_module", lambda name: sd if name == "sounddevice" else mido)
     monkeypatch.setattr(module, "perf_counter", now)
     monkeypatch.setattr(module, "sleep", lambda seconds: streams[0].play())
+    monkeypatch.setattr(module, "debug_log", lambda event, **details: logs.append((event, details)))
     instrument = Instrument()
-    stats = run_live(instrument, seconds=0.025)
+    stats = run_live(instrument, seconds=0.025, debug=debug, channel=channel)
     assert instrument.sample_position > 0
     assert stats["output_sample_rate"] == 48000
     assert instrument.released and not streams[0].active
     assert played and all(np.isfinite(audio).all() for audio in played)
+    if debug:
+        status = [details for event, details in logs if event == "status"][-1]
+        assert status["midi_received"] == 1
+        assert status["midi_accepted"] == (channel is None)
+        assert status["midi_filtered"] == (channel == 1)
+        assert status["model_samples"] > 0
+        assert status["audio_callbacks"] > 0 and status["samples_delivered"] > 0
+        assert status["interval_peak"]["playback"] == 0.25
+        assert any(event == "MIDI" for event, details in logs)
+    else:
+        assert not logs
+
+
+def test_signal_level_diagnostics_include_invalid_samples():
+    from polyddsp.midi_instrument.diagnostics import signal_levels
+
+    assert signal_levels(np.array([])) == {"peak": 0.0, "rms": 0.0, "nonfinite": 0}
+    measured = signal_levels(np.array([-0.25, 0.25, np.nan, np.inf]))
+    assert measured == {"peak": 0.25, "rms": 0.25, "nonfinite": 2}

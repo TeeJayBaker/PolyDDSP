@@ -191,7 +191,7 @@ def test_resume_hides_stale_events_and_appends_jsonl(tmp_path):
 def test_training_config_has_tensorboard_overrides():
     config_dir = Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
-        default = compose(config_name="config")
+        default = compose(config_name="config", overrides=["~local"])
         disabled = compose(config_name="config", overrides=[
             "tensorboard.enabled=false", "tensorboard.flush_secs=5",
         ])
@@ -227,12 +227,15 @@ def test_training_loop_writes_all_summary_types(tmp_path, monkeypatch):
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
         cfg = compose(config_name="config", overrides=[
             f"run.out_dir={tmp_path}", "run.fresh=true", "train.steps=3",
+            "device=cpu",
             "train.log_every=1", "train.eval_cheap_every=1", "train.eval_full_every=1",
         ])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(training, "RawAudioDataset", lambda **kwargs: object())
 
     class TinyModel(torch.nn.Module):
+        STREAMING_VERSION = training.PolyDDSP.STREAMING_VERSION
+
         def __init__(self):
             super().__init__()
             self.gain = torch.nn.Parameter(torch.tensor(0.5))

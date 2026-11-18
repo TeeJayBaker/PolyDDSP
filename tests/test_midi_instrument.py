@@ -12,6 +12,7 @@ import torch
 from polyddsp.midi_instrument import FluidSynthRenderer, MidiEvent, MidiInstrument
 from polyddsp.midi_instrument.render_file import read_midi, render_events, render_file
 from polyddsp.midi_instrument.voices import VoiceAllocator
+from polyddsp.midi_instrument.renderer import IndependentVoiceRenderer
 from polyddsp.model.polyddsp import PolyDDSP
 
 
@@ -61,13 +62,130 @@ class FakeRenderer:
         self.closed = True
 
 
-def tiny_model(use_z=True, noise=True, reverb=True):
+def tiny_model(use_z=True, noise=True, reverb=True, voices=2):
     torch.manual_seed(83)
     return PolyDDSP(
-        n_voices=2, use_z=use_z, use_noise=noise, use_reverb=reverb,
+        n_voices=voices, use_z=use_z, use_noise=noise, use_reverb=reverb,
         n_harmonics=4, z_dim=4, reverb_len=129,
         gru_hidden=16, mlp_hidden=16, mlp_layers=1, pitch_source="cached_basic_pitch",
     ).eval()
+
+
+class FakeIndependentRenderer(IndependentVoiceRenderer):
+    def __init__(self, voices=2):
+        self.sample_rate, self.n_voices = 16000, voices
+        self._renderers = [FakeRenderer(voices=1) for _ in range(voices)]
+        self._closed = False
+
+
+@pytest.mark.parametrize("use_z", [False, True])
+def test_mono_checkpoint_polyphony_matches_sum_of_independent_solo_instruments(use_z):
+    model = tiny_model(use_z=use_z, noise=False, voices=1)
+    original_weights = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    renderer = FakeIndependentRenderer()
+    instrument = MidiInstrument(model, renderer, independent_voices=True)
+    events = [
+        MidiEvent(0, "note_on", channel=0, note=60, velocity=110),
+        MidiEvent(0, "note_on", channel=1, note=67, velocity=65),
+        MidiEvent(129, "note_off", channel=0, note=60),
+        MidiEvent(200, "pitchwheel", channel=1, pitch=4096),
+        MidiEvent(400, "note_off", channel=1, note=67),
+    ]
+    with instrument:
+        actual = np.concatenate([instrument.process(1027, events), instrument.finish()])
+    solos = []
+    for channel in range(2):
+        with MidiInstrument(model, FakeRenderer(voices=1)) as solo:
+            channel_events = [event for event in events if event.channel == channel]
+            solos.append(np.concatenate([solo.process(1027, channel_events), solo.finish()]))
+    np.testing.assert_allclose(actual, sum(solos), rtol=2e-4, atol=2e-5)
+    assert instrument.synth.decoder is model.decoder
+    assert model.n_voices == 1 and not model.decoder.use_velocity
+    assert instrument._z_state is None or instrument._z_state.hidden.shape[1] == 2
+    assert instrument._synthesis_state.hidden.shape[1] == 2
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, original_weights[name], rtol=0, atol=0)
+    assert not np.array_equal(renderer._renderers[0].audio[0], renderer._renderers[1].audio[0])
+
+
+@pytest.mark.parametrize("sizes", [(1,), (13, 51, 0, 197), (256,)])
+def test_independent_voices_are_chunk_independent_with_noise_and_reverb(sizes):
+    model = tiny_model(voices=1)
+
+    def play(chunks):
+        with MidiInstrument(model, FakeIndependentRenderer(), independent_voices=True, noise_seed=89) as instrument:
+            parts = []
+            events = performance_events()
+            for size in cycle(chunks):
+                start = instrument.sample_position
+                if start == 1027:
+                    break
+                end = min(start + size, 1027)
+                parts.append(instrument.process(end - start, [e for e in events if start <= e.sample < end]))
+            instrument.release_all()
+            parts.append(instrument.process(64))
+            parts.append(instrument.finish())
+            return np.concatenate(parts)
+
+    np.testing.assert_allclose(play(sizes), play((1027,)), rtol=2e-4, atol=2e-5)
+
+
+def test_unused_independent_voices_are_silent_including_reverb_tail():
+    with MidiInstrument(tiny_model(voices=1), FakeIndependentRenderer(voices=3), independent_voices=True) as instrument:
+        audio = np.concatenate([instrument.process(513), instrument.finish()])
+        np.testing.assert_array_equal(audio, np.zeros_like(audio))
+
+
+def test_independent_voices_require_mono_model_and_isolated_reference():
+    with pytest.raises(ValueError, match="monophonic model"):
+        MidiInstrument(tiny_model(), FakeIndependentRenderer(), independent_voices=True)
+    with pytest.raises(ValueError, match="isolated reference"):
+        MidiInstrument(tiny_model(voices=1), FakeRenderer(), independent_voices=True)
+
+
+def test_independent_renderer_isolates_references_and_closes_every_synth(monkeypatch):
+    import polyddsp.midi_instrument.renderer as module
+
+    created = []
+    def create(soundfont, rate, voices, **kwargs):
+        assert voices == 1 and rate == 16000
+        renderer = FakeRenderer(voices=1)
+        created.append(renderer)
+        return renderer
+    monkeypatch.setattr(module, "FluidSynthRenderer", create)
+    renderer = IndependentVoiceRenderer("voice.sf2", 16000, 3)
+    renderer.note_on(0, 60, 100)
+    renderer.note_on(1, 67, 70)
+    renderer.pitch_bend(1, 4096)
+    first = renderer.render_voices(128)
+    assert first.shape == (3, 128)
+    assert np.any(first[0]) and np.any(first[1]) and not np.any(first[2])
+    assert not np.array_equal(first[0], first[1])
+    renderer.note_off(0, 60)
+    second = renderer.render_voices(64)
+    assert not second[0].any() and second[1].any()
+    assert [voice.position for voice in created] == [192, 192, 192]
+    renderer.close()
+    renderer.close()
+    assert all(voice.closed for voice in created)
+    with pytest.raises(RuntimeError, match="closed"):
+        renderer.render_voices(1)
+
+
+def test_independent_renderer_cleans_up_partial_initialization(monkeypatch):
+    import polyddsp.midi_instrument.renderer as module
+
+    first = FakeRenderer(voices=1)
+    def create(*args, **kwargs):
+        if create.called:
+            raise RuntimeError("SoundFont load failed")
+        create.called = True
+        return first
+    create.called = False
+    monkeypatch.setattr(module, "FluidSynthRenderer", create)
+    with pytest.raises(RuntimeError, match="SoundFont load failed"):
+        IndependentVoiceRenderer("voice.sf2", 16000, 3)
+    assert first.closed
 
 
 def performance_events():
@@ -135,6 +253,26 @@ def test_reference_features_match_offline_and_only_model_audio_is_returned(monke
     actual = np.concatenate(parts)
     np.testing.assert_allclose(actual, expected[0].numpy(), rtol=2e-4, atol=2e-5)
     assert np.max(np.abs(actual - proxy[0].numpy())) > 1e-3
+
+
+def test_debug_features_identify_signal_stages_without_changing_output():
+    model = tiny_model()
+    reference = MidiInstrument(model, FakeRenderer(), noise_seed=17)
+    instrument = MidiInstrument(model, FakeRenderer(), noise_seed=17)
+    instrument.debug = True
+    events = [MidiEvent(0, "note_on", note=69, velocity=100)]
+    expected = reference.process(256, events)
+    actual = instrument.process(256, events)
+    np.testing.assert_array_equal(actual, expected)
+    measured = instrument.last_diagnostics
+    assert measured["active_voices"] == 1 and measured["pitch_hz"] == [440.0]
+    assert measured["control_frames"] == 4
+    assert measured["model_samples"] == len(actual)
+    assert measured["reference"]["peak"] > 0
+    assert measured["model"]["peak"] == pytest.approx(float(np.abs(actual).max()))
+    assert measured["reference"]["nonfinite"] == measured["model"]["nonfinite"] == 0
+    assert measured["z"]["nonfinite"] == 0 and measured["loudness_range"] is not None
+    assert not reference.last_diagnostics
 
 
 def test_event_on_hop_boundary_belongs_to_next_control_frame(monkeypatch):
@@ -245,12 +383,27 @@ def test_renderer_reports_missing_native_library_and_failed_patch(tmp_path, monk
     patch.touch()
     def unavailable(name): raise ImportError("no native library")
     monkeypatch.setattr(module, "import_module", unavailable)
-    with pytest.raises(RuntimeError, match="native FluidSynth"):
+    with pytest.raises(RuntimeError, match="native FluidSynth") as error:
         FluidSynthRenderer(patch, 16000, 2)
+    assert "ImportError: no native library" in str(error.value)
+    assert "HOMEBREW_PREFIX" in str(error.value)
     native = NativeSynth()
     native.sfload = lambda path: -1
     monkeypatch.setattr(module, "import_module", lambda name: SimpleNamespace(Synth=lambda **kwargs: native))
     with pytest.raises(RuntimeError, match="could not load"):
+        FluidSynthRenderer(patch, 16000, 2)
+    assert native.deleted
+
+
+def test_missing_soundfont_preset_has_actionable_error_and_releases_native_synth(tmp_path, monkeypatch):
+    import polyddsp.midi_instrument.renderer as module
+
+    native = NativeSynth()
+    native.program_select = lambda *args: -1
+    monkeypatch.setattr(module, "import_module", lambda name: SimpleNamespace(Synth=lambda **kwargs: native))
+    patch = tmp_path / "guitar.sf2"
+    patch.touch()
+    with pytest.raises(RuntimeError, match="--preset 0"):
         FluidSynthRenderer(patch, 16000, 2)
     assert native.deleted
 

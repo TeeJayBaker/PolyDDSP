@@ -1,13 +1,14 @@
 defaults:
-  - experiment: guitarset
   - _self_
   - optional local: default
+  - experiment: guitarset
   - override hydra/job_logging: stdout
 
 run:
   data_root: ${oc.env:POLYDDSP_DATA_DIR,/data/polyddsp}
   # Base directory for all pitch caches. Each source owns one child directory.
   cache_root: ${oc.env:POLYDDSP_CACHE_DIR,./data}
+  pitch_cache_source: basic-pitch
   devices:
     guitarset: auto
     gaps: auto
@@ -16,8 +17,8 @@ run:
 data_root: ${experiment.dataset.root}
 file_glob: ${experiment.dataset.file_glob}
 midi_glob: ${experiment.dataset.midi_glob}
-n_voices: ${experiment.model.n_voices}
-model: basic-pitch     # basic-pitch | neutone-amt-streaming | neutone-amt-nonstreaming | ground-truth
+n_voices: ${oc.select:experiment.dataset.pitch_cache_voices,${experiment.model.n_voices}}
+model: ${experiment.dataset.pitch_cache_source} # same source as training; can be overridden
 model_path: null       # Neutone Lightning checkpoint or ONNX export
 output_dir: ${run.cache_root}/${model}/${experiment.name}
 # Override output_dir=null only when intentionally writing legacy sidecars beside audio.

@@ -596,6 +596,7 @@ def main(cfg: DictConfig) -> None:
         pitch_cache_root=cfg.experiment.dataset.get("pitch_cache_root"),
         f0_hop=cfg.model.frame_hop,
         n_voices=n_voices_for_cache,
+        max_voices=cfg.experiment.model.n_voices if n_voices_for_cache is not None else None,
     )
     val_ds = RawAudioDataset(
         root=cfg.experiment.dataset.root,
@@ -610,6 +611,7 @@ def main(cfg: DictConfig) -> None:
         pitch_cache_root=cfg.experiment.dataset.get("pitch_cache_root"),
         f0_hop=cfg.model.frame_hop,
         n_voices=n_voices_for_cache,
+        max_voices=cfg.experiment.model.n_voices if n_voices_for_cache is not None else None,
     )
     model = PolyDDSP.from_cfg(cfg).to(device)
 

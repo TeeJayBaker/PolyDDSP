@@ -66,23 +66,28 @@ def test_checkpoint_stores_render_scales(tmp_path: Path) -> None:
     assert saved["render_scales"] == {"z_scale": 0.5, "noise_scale": 0.5}
 
 
-def test_noise_warmup_defaults_to_z_warmup_settings() -> None:
+def test_noise_warmup_matches_z_defaults_but_overrides_are_independent() -> None:
     config_dir = Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        defaults = compose(config_name="config", overrides=["~local"])
         cfg = compose(config_name="config", overrides=[
-            "train.z_warmup.enabled=true",
+            "~local",
+            "train.z_warmup.enabled=false",
             "train.z_warmup.block_pct=25",
             "train.z_warmup.ramp_pct=15",
         ])
         separate = compose(config_name="config", overrides=[
+            "~local",
             "train.z_warmup.enabled=true",
             "train.noise_warmup.enabled=false",
             "train.noise_warmup.block_pct=5",
             "train.noise_warmup.ramp_pct=20",
         ])
+    assert defaults.train.z_warmup == defaults.train.noise_warmup
+    assert not cfg.train.z_warmup.enabled
     assert cfg.train.noise_warmup.enabled
-    assert cfg.train.noise_warmup.block_pct == 25
-    assert cfg.train.noise_warmup.ramp_pct == 15
+    assert cfg.train.noise_warmup.block_pct == 40
+    assert cfg.train.noise_warmup.ramp_pct == 10
     assert separate.train.z_warmup.enabled
     assert not separate.train.noise_warmup.enabled
     assert separate.train.noise_warmup.block_pct == 5

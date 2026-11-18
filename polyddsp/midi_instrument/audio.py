@@ -58,6 +58,7 @@ class AudioRingBuffer:
         self._read = self._write = self._count = 0
         self._lock = Lock()
         self.underruns = 0
+        self.samples_read = 0
 
     @property
     def free(self) -> int:
@@ -86,6 +87,7 @@ class AudioRingBuffer:
             output[first:count] = self._buffer[:count - first]
             self._read = (self._read + count) % len(self._buffer)
             self._count -= count
+            self.samples_read += count
             if count < len(output):
                 self.underruns += 1
         finally:

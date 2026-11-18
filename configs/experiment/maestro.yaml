@@ -18,3 +18,9 @@ experiment:
     primary: [loudness, multipitch, mss, mfcc, clap, fad]
     multipitch: true
     clap_prompt: "solo grand piano"
+
+train:
+  steps: 20000
+  batch_size: 2
+  eval_cheap_every: 500
+  eval_full_every: 1000000
