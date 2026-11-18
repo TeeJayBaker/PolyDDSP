@@ -152,6 +152,7 @@ class FilteredNoise(nn.Module):
         *,
         noise: torch.Tensor | None = None,
         seed: int | None = None,
+        frame_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, NoiseState]:
         """Filter new control frames, retaining overlap and delay compensation.
 
@@ -164,10 +165,19 @@ class FilteredNoise(nn.Module):
         boundaries and interleaved streams. seed is optional on the first call
         only. Explicit noise bypasses the generator and does not advance it.
         State and model settings must stay fixed; this method disables autograd.
+
+        frame_mask optionally enables excitation per (batch, frame), as a bool
+        tensor on the controls' device. Mask before filtering so released voices
+        retain their existing FIR overlap instead of abruptly cutting the tail.
         """
         if noise_mags.ndim != 3 or noise_mags.shape[-1] != self.n_bands:
             raise ValueError("noise_mags must have shape (batch, frames, n_bands)")
         B, count, _ = noise_mags.shape
+        if frame_mask is not None and (
+            frame_mask.shape != (B, count) or frame_mask.dtype != torch.bool
+            or frame_mask.device != noise_mags.device
+        ):
+            raise ValueError("frame_mask must be bool (batch, frames) on the controls' device")
         fft_size = _next_pow2(self.frame_hop + self.ir_size - 1)
         tail_size = fft_size - self.frame_hop
         rng = torch.Generator(device="cpu")
@@ -196,6 +206,9 @@ class FilteredNoise(nn.Module):
         if noise is None:
             noise = torch.empty(count, B, self.frame_hop).uniform_(-1.0, 1.0, generator=rng)
             noise = noise.permute(1, 0, 2).reshape(B, length).to(noise_mags.device)
+        if frame_mask is not None:
+            noise = noise.to(device=noise_mags.device).reshape(B, count, self.frame_hop)
+            noise = (noise * frame_mask.unsqueeze(-1)).reshape(B, length)
         oa = self._overlap_add(self._filter_frames(noise_mags, noise))
         oa[:, :tail_size] += overlap
         dropped = min(skip, length)

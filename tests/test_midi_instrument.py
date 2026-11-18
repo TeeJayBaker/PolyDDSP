@@ -156,6 +156,36 @@ def test_ten_playback_voices_share_one_reference_feature_stream(monkeypatch, tra
         torch.testing.assert_close(tensor, weights[name], rtol=0, atol=0)
 
 
+def test_expanded_mono_playback_has_no_noise_from_inactive_slots(monkeypatch):
+    model = tiny_model(voices=1, reverb=False)
+    original = model.noise_synth.stream
+    noise = []
+
+    def capture(*args, **kwargs):
+        output, state = original(*args, **kwargs)
+        noise.append(output.clone())
+        return output, state
+
+    monkeypatch.setattr(model.noise_synth, "stream", capture)
+    with MidiInstrument(model, FakeRenderer(voices=10), noise_seed=17) as instrument:
+        instrument.process(256, [MidiEvent(0, "note_on", note=69, velocity=100)])
+        instrument.process(256)
+        assert noise[0][0].abs().max() > 0
+        assert not torch.cat(noise, dim=-1)[1:].any()
+        instrument.release_all()
+        instrument.process(256)  # drain the active slot's remaining FIR overlap
+        instrument.process(256)
+        assert not noise[-1].any()
+
+
+def test_expanded_mono_noise_gate_preserves_normal_checkpoint_playback():
+    model = tiny_model(voices=1)
+    with MidiInstrument(model, FakeRenderer(voices=1)) as instrument:
+        assert not instrument.synth.gate_inactive_noise
+    with MidiInstrument(tiny_model(voices=2), FakeRenderer(voices=10)) as instrument:
+        assert not instrument.synth.gate_inactive_noise
+
+
 def test_reference_features_match_offline_and_only_model_audio_is_returned(monkeypatch):
     model = tiny_model(noise=False, reverb=False)
     def no_transcription(*args, **kwargs):

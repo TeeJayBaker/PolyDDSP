@@ -247,6 +247,9 @@ decoder weights and input architecture while playing the requested number of
 notes. This needs no retraining or checkpoint/config edits. Note releases,
 sustain, pitch bend, and voice stealing retain their usual behavior. A full
 voice bank steals the quietest note, breaking ties by age.
+When expanding a mono checkpoint, inactive MIDI slots receive no new noise
+excitation; existing filter and reverb tails still decay. This prevents unused
+slots from adding the mono model's noise output to each played note.
 The same `--voices` option is available in `polyddsp-midi-render`. Omitting it
 uses the checkpoint's voice count. More playback voices increase decoder and
 synthesis work; reference feature extraction still runs once per block.

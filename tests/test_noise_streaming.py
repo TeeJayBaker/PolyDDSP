@@ -84,6 +84,42 @@ def test_noise_seeded_draws_do_not_depend_on_chunk_size():
     assert (one - other).abs().max().item() > 1e-3
 
 
+@pytest.mark.parametrize("chunks", [(1,), (3, 0, 7, 2), (99,)])
+def test_noise_frame_mask_gates_excitation_and_preserves_filter_tail(chunks):
+    synth = FilteredNoise()
+    generator = torch.Generator().manual_seed(44)
+    mags = torch.randn(2, 12, 65, generator=generator) + 5
+    noise = torch.rand(2, 12 * 64, generator=generator) * 2 - 1
+    mask = torch.zeros(2, 12, dtype=torch.bool)
+    mask[0, 1:5] = True
+    masked_noise = noise * mask.repeat_interleave(64, dim=-1)
+    expected = synth(mags, noise=masked_noise)
+    outputs, state, consumed = [], None, 0
+    for size in cycle(chunks):
+        if consumed == mags.shape[1]:
+            break
+        end = min(consumed + size, mags.shape[1])
+        block, state = synth.stream(
+            mags[:, consumed:end], state,
+            noise=noise[:, consumed * 64:end * 64], frame_mask=mask[:, consumed:end],
+        )
+        outputs.append(block)
+        consumed = end
+    actual = torch.cat([*outputs, synth.flush(state)], dim=-1)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert not actual[1].any()
+    # Excitation ends after frame 4, but the FIR overlap must still ring out.
+    assert actual[0, 5 * 64:5 * 64 + synth.ir_size].abs().max() > 1e-6
+
+
+def test_noise_frame_mask_rejects_wrong_shape_or_dtype():
+    synth = FilteredNoise()
+    mags = torch.zeros(2, 3, 65)
+    for mask in [torch.ones(2, 2, dtype=torch.bool), torch.ones(2, 3)]:
+        with pytest.raises(ValueError, match="frame_mask"):
+            synth.stream(mags, frame_mask=mask)
+
+
 def test_noise_empty_calls_and_interleaved_streams_preserve_state():
     synth = FilteredNoise()
     mags = torch.randn(2, 12, 65) + 2

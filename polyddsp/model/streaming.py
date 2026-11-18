@@ -50,6 +50,7 @@ class StreamingSynthesizer(nn.Module):
         z_scale: float = 1.0,
         noise_scale: float = 1.0,
         noise_seed: int | None = None,
+        gate_inactive_noise: bool = False,
     ) -> None:
         super().__init__()
         if decoder.n_harmonics != additive.n_harmonics:
@@ -65,9 +66,13 @@ class StreamingSynthesizer(nn.Module):
         self.z_scale = z_scale
         self.noise_scale = noise_scale
         self.noise_seed = noise_seed
+        self.gate_inactive_noise = gate_inactive_noise
 
     @classmethod
-    def from_model(cls, model: PolyDDSP, *, noise_seed: int | None = None) -> StreamingSynthesizer:
+    def from_model(
+        cls, model: PolyDDSP, *, noise_seed: int | None = None,
+        gate_inactive_noise: bool = False,
+    ) -> StreamingSynthesizer:
         """Reuse a loaded model's trained synthesis modules and checkpoint scales."""
         return cls(
             model.decoder, model.additive,
@@ -75,6 +80,7 @@ class StreamingSynthesizer(nn.Module):
             model.reverb if model.use_reverb else None,
             z_scale=model.inference_z_scale, noise_scale=model.inference_noise_scale,
             noise_seed=noise_seed,
+            gate_inactive_noise=gate_inactive_noise,
         )
 
     @property
@@ -115,6 +121,10 @@ class StreamingSynthesizer(nn.Module):
         pitch and velocity: (B, V, frames), pitch in Hz. loudness: (B, frames),
         scaled as (db/80)+1. z: (B, frames, z_dim) for z-enabled models.
         Optional explicit noise: (B, V, frames * frame_hop).
+
+        gate_inactive_noise silences new noise excitation for pitch=0 slots.
+        It is opt-in for note-driven playback; the default retains the trained
+        reconstruction behavior, including noise on unvoiced frames.
 
         None starts/resets a stream. Empty frame blocks are accepted. Harmonic
         interpolation holds one future control frame; noise delay compensation
@@ -169,9 +179,11 @@ class StreamingSynthesizer(nn.Module):
         noise_audio = empty
         if self.noise_synth is not None:
             excitation = None if noise is None else noise.reshape(B * V, -1)
+            frame_mask = (pitch > 0).reshape(B * V, count) if self.gate_inactive_noise else None
             folded, noise_state = self.noise_synth.stream(
                 noise_mags.reshape(B * V, count, self.decoder.n_bands), noise_state,
                 noise=excitation, seed=self.noise_seed if noise_state is None else None,
+                frame_mask=frame_mask,
             )
             noise_audio = folded.reshape(B, V, folded.shape[-1]).sum(dim=1)
         dry, harmonic_queue, noise_queue = self._mix(
