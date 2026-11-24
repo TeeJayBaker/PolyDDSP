@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
+import pytest
 from hydra import compose, initialize_config_dir
 
 from polyddsp.losses import MultiScaleSpectral
@@ -119,3 +120,32 @@ def test_zero_noise_scale_blocks_noise_output_and_head_gradient() -> None:
     noise_start = 1 + model.decoder.n_harmonics
     assert torch.count_nonzero(head_grad[:noise_start]).item() > 0
     assert torch.count_nonzero(head_grad[noise_start:]).item() == 0
+
+
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
+    config_dir = Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        overrides = ["~local", "experiment=jmemes", "run.fresh=false"]
+        if global_noise:
+            overrides.append("model.global_noise=true")
+        cfg = compose(config_name="config", overrides=overrides)
+    assert cfg.model.global_noise == global_noise
+    expected_suffix = "_ground-truth" + ("_global_noise" if global_noise else "")
+    assert cfg.run.name.startswith("jmemes_")
+    assert cfg.run.name.endswith(expected_suffix)
+    assert Path(cfg.run.out_dir).name == cfg.run.name
+    cfg.run.out_dir = str(tmp_path / cfg.run.name)
+    assert TrainState.out_dir_for(cfg) == Path(cfg.run.out_dir)
+    for name in (
+        "jmemes_261120T1200_ground-truth",
+        "jmemes_261120T1200_ground-truth_global_noise",
+        "jmemes_261122T1200_ground-truth",
+        "jmemes_261122T1200_ground-truth_global_noise",
+        "jmemes_261123T1200_basic-pitch_global_noise",
+        "mir-st500_261123T1200_ground-truth_global_noise",
+    ):
+        (tmp_path / name).mkdir()
+    assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
+    cfg.run.fresh = True
+    assert TrainState.out_dir_for(cfg) == Path(cfg.run.out_dir)

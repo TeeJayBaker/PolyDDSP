@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from polyddsp.model.additive import AdditiveSynth
-from polyddsp.model.decoder import VoiceDecoder
+from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
 from polyddsp.model.noise import FilteredNoise, NoiseState
 from polyddsp.model.parity_ops import scale_f0_hz
 from polyddsp.model.reverb import Reverb, ReverbState
@@ -29,6 +29,7 @@ class SynthesisState:
     noise_queue: torch.Tensor
     noise: NoiseState | None
     reverb: ReverbState | None
+    noise_hidden: torch.Tensor | None = None
 
 
 class StreamingSynthesizer(nn.Module):
@@ -47,6 +48,7 @@ class StreamingSynthesizer(nn.Module):
         noise_synth: FilteredNoise | None = None,
         reverb: Reverb | None = None,
         *,
+        noise_decoder: GlobalNoiseDecoder | None = None,
         z_scale: float = 1.0,
         noise_scale: float = 1.0,
         noise_seed: int | None = None,
@@ -59,14 +61,22 @@ class StreamingSynthesizer(nn.Module):
             noise_synth.frame_hop != additive.frame_hop or noise_synth.n_bands != decoder.n_bands
         ):
             raise ValueError("decoder and noise synthesizer timing/dimensions must match")
+        if noise_decoder is not None and (
+            noise_synth is None or noise_decoder.n_bands != noise_synth.n_bands
+            or decoder.predict_noise
+        ):
+            raise ValueError("global noise requires a matching synth and a harmonic-only voice decoder")
+        if noise_synth is not None and noise_decoder is None and not decoder.predict_noise:
+            raise ValueError("harmonic-only voice decoder requires a global noise decoder")
         self.decoder = decoder
+        self.noise_decoder = noise_decoder
         self.additive = additive
         self.noise_synth = noise_synth
         self.reverb = reverb
         self.z_scale = z_scale
         self.noise_scale = noise_scale
         self.noise_seed = noise_seed
-        self.gate_inactive_noise = gate_inactive_noise
+        self.gate_inactive_noise = gate_inactive_noise and noise_decoder is None
 
     @classmethod
     def from_model(
@@ -78,6 +88,7 @@ class StreamingSynthesizer(nn.Module):
             model.decoder, model.additive,
             model.noise_synth if model.use_noise else None,
             model.reverb if model.use_reverb else None,
+            noise_decoder=model.noise_decoder,
             z_scale=model.inference_z_scale, noise_scale=model.inference_noise_scale,
             noise_seed=noise_seed,
             gate_inactive_noise=gate_inactive_noise,
@@ -120,10 +131,12 @@ class StreamingSynthesizer(nn.Module):
 
         pitch and velocity: (B, V, frames), pitch in Hz. loudness: (B, frames),
         scaled as (db/80)+1. z: (B, frames, z_dim) for z-enabled models.
-        Optional explicit noise: (B, V, frames * frame_hop).
+        Optional explicit noise: (B, V, frames * frame_hop), or
+        (B, frames * frame_hop) with a global noise decoder.
 
         gate_inactive_noise silences new noise excitation for pitch=0 slots.
-        It is opt-in for note-driven playback; the default retains the trained
+        It applies only to per-voice noise and is opt-in for note-driven playback;
+        the default retains the trained
         reconstruction behavior, including noise on unvoiced frames.
 
         None starts/resets a stream. Empty frame blocks are accepted. Harmonic
@@ -141,9 +154,9 @@ class StreamingSynthesizer(nn.Module):
         controls = [pitch, velocity, loudness] + ([z] if self.decoder.use_z else [])
         if any(t.device != pitch.device or t.dtype != pitch.dtype for t in controls):
             raise ValueError("all controls must have the same device and dtype")
-        if noise is not None and (
-            self.noise_synth is None or noise.shape != (B, V, count * self.additive.frame_hop)
-        ):
+        noise_shape = ((B, count * self.frame_hop) if self.noise_decoder is not None
+                       else (B, V, count * self.frame_hop))
+        if noise is not None and (self.noise_synth is None or noise.shape != noise_shape):
             raise ValueError("explicit noise requires an enabled noise path and matching samples")
 
         empty = pitch.new_empty(B, 0)
@@ -176,16 +189,25 @@ class StreamingSynthesizer(nn.Module):
         else:
             harmonic = empty
         noise_state = state.noise
+        noise_hidden = state.noise_hidden
         noise_audio = empty
         if self.noise_synth is not None:
-            excitation = None if noise is None else noise.reshape(B * V, -1)
+            if self.noise_decoder is not None:
+                noise_mags, noise_hidden = self.noise_decoder.forward_with_state(
+                    loudness, z, self.z_scale, noise_hidden,
+                )
+                streams = B
+            else:
+                streams = B * V
+            excitation = None if noise is None else noise.reshape(streams, -1)
             frame_mask = (pitch > 0).reshape(B * V, count) if self.gate_inactive_noise else None
             folded, noise_state = self.noise_synth.stream(
-                noise_mags.reshape(B * V, count, self.decoder.n_bands), noise_state,
+                noise_mags.reshape(streams, count, self.noise_synth.n_bands), noise_state,
                 noise=excitation, seed=self.noise_seed if noise_state is None else None,
                 frame_mask=frame_mask,
             )
-            noise_audio = folded.reshape(B, V, folded.shape[-1]).sum(dim=1)
+            noise_audio = (folded if self.noise_decoder is not None
+                           else folded.reshape(B, V, folded.shape[-1]).sum(dim=1))
         dry, harmonic_queue, noise_queue = self._mix(
             harmonic, noise_audio, state.harmonic_queue, state.noise_queue,
         )
@@ -199,6 +221,7 @@ class StreamingSynthesizer(nn.Module):
             context_pitch[:, :, keep:].clone(), context_harm[:, :, keep:].clone(),
             context_amp[:, :, keep:].clone(), end - keep,
             harmonic_queue, noise_queue, noise_state, reverb_state,
+            None if noise_hidden is None else noise_hidden.clone(),
         )
         return output, next_state
 
@@ -222,7 +245,8 @@ class StreamingSynthesizer(nn.Module):
         noise = harmonic[:, :0]
         if self.noise_synth is not None and state.noise is not None:
             folded = self.noise_synth.flush(state.noise)
-            noise = folded.reshape(B, V, folded.shape[-1]).sum(dim=1)
+            noise = (folded if self.noise_decoder is not None
+                     else folded.reshape(B, V, folded.shape[-1]).sum(dim=1))
         dry, harmonic_queue, noise_queue = self._mix(
             harmonic, noise, state.harmonic_queue, state.noise_queue,
         )

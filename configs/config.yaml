@@ -8,7 +8,11 @@ ckpt: null  # set on the eval CLI: `ckpt=outputs/<run>/best.pt`
 device: ${oc.select:run.devices.${experiment.name},auto} # auto | cpu | cuda | cuda:N
 
 run:
-  name: ${experiment.name}_${now:%y%m%dT%H%M}_${experiment.dataset.pitch_cache_source}
+  name: ${experiment.name}_${now:%y%m%dT%H%M}_${experiment.dataset.pitch_cache_source}${oc.select:run.noise_suffixes.${model.global_noise}}
+  # OmegaConf interpolates boolean resolver arguments as True / False.
+  noise_suffixes:
+    "False": ""
+    "True": _global_noise
   seed: 0
   out_dir: ${oc.env:POLYDDSP_OUT_DIR,outputs}/${run.name}
   data_root: ${oc.env:POLYDDSP_DATA_DIR,/data/polyddsp}
@@ -39,6 +43,7 @@ model:
   n_harmonics: 100
   z_dim: 16
   noise_bands: 65
+  global_noise: false   # one independent noise decoder for the entire mixture
   noise_window: 0       # 0 → window_size = ir_size = 2*(n_bands-1) (DDSP default)
   reverb_len: 48000     # DDSP solo_instrument.gin
   loudness_n_fft: 512   # trailing Hann window: 32 ms at 16 kHz

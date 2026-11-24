@@ -11,10 +11,11 @@ from polyddsp.model.polyddsp import PolyDDSP
 from polyddsp.model.streaming import StreamingSynthesizer
 
 
-def _model(voices=2, use_z=True, noise=True, reverb=True, bands=65):
+def _model(voices=2, use_z=True, noise=True, reverb=True, bands=65, global_noise=False):
     torch.manual_seed(61)
     return PolyDDSP(
         n_voices=voices, use_z=use_z, use_noise=noise, use_reverb=reverb,
+        global_noise=global_noise,
         n_harmonics=4, z_dim=4, noise_bands=bands, reverb_len=257,
         gru_hidden=16, mlp_hidden=16, mlp_layers=1,
         pitch_source="cached_basic_pitch",
@@ -57,6 +58,7 @@ def _stream(synth, controls, sizes, excitation=None):
 
 
 @pytest.mark.parametrize("sizes", [(1,), (7, 0, 3), (99,)])
+@pytest.mark.parametrize("global_noise", [False, True])
 @pytest.mark.parametrize("voices,use_z,noise,reverb,bands", [
     (1, False, False, False, 9),
     (2, True, False, False, 9),
@@ -65,10 +67,11 @@ def _stream(synth, controls, sizes, excitation=None):
     (2, True, True, True, 65),
     (2, True, True, True, 257),  # noise compensation exceeds a control hop
 ])
-def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, bands, sizes):
-    model = _model(voices, use_z, noise, reverb, bands)
+def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, bands, sizes, global_noise):
+    model = _model(voices, use_z, noise, reverb, bands, global_noise)
     controls = _controls(model)
-    excitation = torch.rand(2, voices, 37 * 64) * 2 - 1 if noise else None
+    noise_shape = (2, 37 * 64) if global_noise else (2, voices, 37 * 64)
+    excitation = torch.rand(noise_shape) * 2 - 1 if noise else None
     model.inference_z_scale = 0.5
     model.inference_noise_scale = 0.7
     synth = StreamingSynthesizer.from_model(model).eval()
@@ -84,8 +87,9 @@ def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, b
         torch.testing.assert_close(full, expected_full, rtol=1e-4, atol=1e-5)
 
 
-def test_core_is_independent_of_analysis_and_trainable_path_has_gradients(monkeypatch):
-    model = _model()
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_core_is_independent_of_analysis_and_trainable_path_has_gradients(monkeypatch, global_noise):
+    model = _model(global_noise=global_noise)
     def unexpected(*args, **kwargs):
         raise AssertionError("synthesis must not call any audio/pitch encoder")
     for component in (model.pitch_encoder, model.loudness, model.z_encoder):
@@ -95,6 +99,8 @@ def test_core_is_independent_of_analysis_and_trainable_path_has_gradients(monkey
     audio.square().mean().backward()
     assert model.decoder.gru.weight_hh_l0.grad.abs().sum() > 0
     assert model.reverb.ir.grad.abs().sum() > 0
+    if global_noise:
+        assert model.noise_decoder.gru.weight_hh_l0.grad.abs().sum() > 0
     synth = StreamingSynthesizer.from_model(model, noise_seed=67).eval()
     assert synth.decoder is model.decoder
     assert not hasattr(synth, "pitch_encoder")
@@ -104,8 +110,9 @@ def test_core_is_independent_of_analysis_and_trainable_path_has_gradients(monkey
     torch.testing.assert_close(one, many, rtol=1e-4, atol=1e-5)
 
 
-def test_one_frame_empty_calls_and_reset():
-    model = _model()
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_one_frame_empty_calls_and_reset(global_noise):
+    model = _model(global_noise=global_noise)
     synth = StreamingSynthesizer.from_model(model, noise_seed=71)
     controls = _controls(model, frames=1)
     pitch, velocity, loudness, z = controls
@@ -123,20 +130,27 @@ def test_one_frame_empty_calls_and_reset():
     torch.testing.assert_close(synth.flush(reset), tail, rtol=0, atol=0)
 
 
-def test_control_state_is_small_and_independent_between_streams():
-    model = _model()
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_control_state_is_small_and_independent_between_streams(global_noise):
+    model = _model(global_noise=global_noise)
     synth = StreamingSynthesizer.from_model(model, noise_seed=73)
     controls = _controls(model, frames=100)
     _, state = synth.process(*controls)
-    snapshots = [t.clone() for t in (state.hidden, state.phase, state.pitch, state.harmonics, state.amplitudes)]
-    for tensor in (state.hidden, state.phase, state.pitch, state.harmonics, state.amplitudes,
-                   state.harmonic_queue, state.noise_queue):
+    tensors = [state.hidden, state.phase, state.pitch, state.harmonics, state.amplitudes,
+               state.harmonic_queue, state.noise_queue]
+    if global_noise:
+        assert state.noise_hidden.shape == (1, 2, 16)
+        assert state.hidden.shape == (1, 2 * model.n_voices, 16)
+        assert state.noise.overlap.shape[0] == 2
+        tensors.append(state.noise_hidden)
+    snapshots = [t.clone() for t in tensors]
+    for tensor in tensors:
         assert not tensor.requires_grad
         assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
     other = _controls(model, frames=5)
     synth.process(*other, None)
     synth.process(*other, state)
-    for actual, saved in zip((state.hidden, state.phase, state.pitch, state.harmonics, state.amplitudes), snapshots):
+    for actual, saved in zip(tensors, snapshots):
         torch.testing.assert_close(actual, saved, rtol=0, atol=0)
 
 

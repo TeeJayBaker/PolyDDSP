@@ -1,11 +1,8 @@
-"""Single shared decoder, joint (amp, harm_dist, noise_mags) head per voice.
+"""Shared voice decoder and optional independent global noise decoder.
 
-Generalises DDSP's `ddsp.decoders.RnnFcDecoder` to V voices via batch fold. One
-GRU's hidden state drives all three heads — that's the load-bearing structural
-property: it forces gradient coupling between the amplitude, harmonic
-distribution and filtered-noise magnitudes so the optimiser can't drain one head
-while another collapses (the "IR-as-amplifier" trap that PolyDDSP's earlier
-split-decoder design exhibited).
+The default voice decoder jointly predicts amplitude, harmonic distribution,
+and noise magnitudes from one GRU. Global-noise models omit its noise outputs
+and use a separate decoder conditioned on mixture loudness and optional z.
 
 Voice fold is `(B,V,T,...) → (B*V, T, ...)` so the same weights process every
 voice slot. Voice identity is unstable (FIFO with eviction in `pitch.py`), so V
@@ -87,7 +84,7 @@ def _stack_voice_features(
 
 
 class VoiceDecoder(nn.Module):
-    """Per-voice decoder with joint (amp, harm_dist, noise_mags) head.
+    """Per-voice decoder with amplitude, harmonics, and optional noise outputs.
 
     DDSP's `RnnFcDecoder` generalised to V voices via batch fold. Inputs are
     `(B, V, T, ...)`; the decoder folds to `(B*V, T, ...)`, runs one shared
@@ -95,7 +92,7 @@ class VoiceDecoder(nn.Module):
 
         amp_v:      (B, V, T)                  — modified-sigmoid bounded
         harm_dist:  (B, V, T, n_harmonics)     — raw logits
-        noise_mags: (B, V, T, n_bands)         — raw logits
+        noise_mags: (B, V, T, n_bands) or None when predict_noise=False
 
     The synthesisers (`AdditiveSynth`, `FilteredNoise`) apply their own
     activations (exp_sigmoid, normalize_harmonics, etc.) — DDSP convention.
@@ -111,6 +108,7 @@ class VoiceDecoder(nn.Module):
         mlp_layers: int = 3,
         use_z: bool = False,
         use_velocity: bool = True,
+        predict_noise: bool = True,
     ) -> None:
         super().__init__()
         self.use_z = use_z
@@ -118,6 +116,7 @@ class VoiceDecoder(nn.Module):
         self.use_velocity = use_velocity
         self.n_harmonics = n_harmonics
         self.n_bands = n_bands
+        self.predict_noise = predict_noise
 
         self.f0_mlp = _MLP(1, mlp_hidden, mlp_layers)
         if use_velocity:
@@ -137,11 +136,11 @@ class VoiceDecoder(nn.Module):
         # The post-MLP sees the GRU output concatenated with its own input
         # (residual skip), as in DDSP's `RnnFcDecoder`.
         self.post_mlp = _MLP(gru_hidden + cat_dim, mlp_hidden, mlp_layers)
-        # Joint head: 1 (amp) + n_harmonics (harm_dist) + n_bands (noise_mags).
+        # Global-noise models only need amplitude and harmonics here.
         # DDSP's `tfkl.Dense(n_out)` defaults to glorot_uniform + zero bias;
         # PyTorch's `nn.Linear` bias defaults to a non-zero uniform, which lands
         # the amp-slot bias at a small but significant negative value on init.
-        self.head = _glorot_dense(mlp_hidden, 1 + n_harmonics + n_bands)
+        self.head = _glorot_dense(mlp_hidden, 1 + n_harmonics + (n_bands if predict_noise else 0))
 
     def forward(
         self,
@@ -150,7 +149,7 @@ class VoiceDecoder(nn.Module):
         loudness: torch.Tensor,
         z: torch.Tensor | None,
         z_scale: float | None = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         harm, amp, noise, _ = self.forward_with_state(pitch, velocity, loudness, z, z_scale)
         return harm, amp, noise
 
@@ -163,7 +162,7 @@ class VoiceDecoder(nn.Module):
         z_scale: float = 1.0,
         hidden: torch.Tensor | None = None,
         n_core: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Decode new scaled control frames and return the GRU's next state.
 
         n_core optionally excludes lookahead frames from the returned state,
@@ -194,9 +193,78 @@ class VoiceDecoder(nn.Module):
             ahead, _ = self.gru(cat[:, n_core:], next_hidden)
             gru_out = torch.cat([gru_out, ahead], dim=1)
         post = self.post_mlp(torch.cat([cat, gru_out], dim=-1))
-        head_out = self.head(post)  # (B*V, T, 1+H+n_bands)
+        head_out = self.head(post)  # (B*V, T, 1+H [+ n_bands])
 
         amp_v = _modified_sigmoid(head_out[..., 0]).reshape(B, V, T)
         harm_dist = head_out[..., 1:1 + self.n_harmonics].reshape(B, V, T, self.n_harmonics)
-        noise_mags = head_out[..., 1 + self.n_harmonics:].reshape(B, V, T, self.n_bands)
+        noise_mags = (
+            head_out[..., 1 + self.n_harmonics:].reshape(B, V, T, self.n_bands)
+            if self.predict_noise else None
+        )
         return harm_dist, amp_v, noise_mags, next_hidden
+
+
+class GlobalNoiseDecoder(nn.Module):
+    """Mixture loudness and optional z → noise logits (B, T, n_bands).
+
+    All learned layers belong to this decoder. It shares input conditioning
+    with the voice decoder, but receives no per-voice pitch or velocity.
+    """
+
+    def __init__(
+        self,
+        z_dim: int = 16,
+        n_bands: int = 65,
+        gru_hidden: int = 512,
+        mlp_hidden: int = 512,
+        mlp_layers: int = 3,
+        use_z: bool = False,
+    ) -> None:
+        super().__init__()
+        self.use_z = use_z
+        self.n_bands = n_bands
+        self.loud_mlp = _MLP(1, mlp_hidden, mlp_layers)
+        if use_z:
+            self.z_mlp = _MLP(z_dim, mlp_hidden, mlp_layers)
+        cat_dim = (1 + int(use_z)) * mlp_hidden
+        self.gru = nn.GRU(cat_dim, gru_hidden, batch_first=True)
+        for name, p in self.gru.named_parameters():
+            if "weight_hh" in name:
+                nn.init.orthogonal_(p)
+            elif "bias" in name:
+                nn.init.zeros_(p)
+        self.post_mlp = _MLP(gru_hidden + cat_dim, mlp_hidden, mlp_layers)
+        self.head = _glorot_dense(mlp_hidden, n_bands)
+
+    def forward(
+        self,
+        loudness: torch.Tensor,
+        z: torch.Tensor | None,
+        z_scale: float = 1.0,
+    ) -> torch.Tensor:
+        noise, _ = self.forward_with_state(loudness, z, z_scale)
+        return noise
+
+    def forward_with_state(
+        self,
+        loudness: torch.Tensor,
+        z: torch.Tensor | None,
+        z_scale: float = 1.0,
+        hidden: torch.Tensor | None = None,
+        n_core: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode frames, returning GRU state after the core, before lookahead."""
+        count = loudness.shape[1]
+        n_core = count if n_core is None else n_core
+        if not 1 <= n_core <= count:
+            raise ValueError("n_core must select at least one supplied frame")
+        feats = [self.loud_mlp(loudness.unsqueeze(-1))]
+        if self.use_z:
+            feats.append(self.z_mlp(z) * z_scale)
+        cat = torch.cat(feats, dim=-1)
+        gru_out, next_hidden = self.gru(cat[:, :n_core], hidden)
+        if count > n_core:
+            ahead, _ = self.gru(cat[:, n_core:], next_hidden)
+            gru_out = torch.cat([gru_out, ahead], dim=1)
+        post = self.post_mlp(torch.cat([cat, gru_out], dim=-1))
+        return self.head(post), next_hidden

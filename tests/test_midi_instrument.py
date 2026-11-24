@@ -61,10 +61,11 @@ class FakeRenderer:
         self.closed = True
 
 
-def tiny_model(use_z=True, noise=True, reverb=True, voices=2):
+def tiny_model(use_z=True, noise=True, reverb=True, voices=2, global_noise=False):
     torch.manual_seed(83)
     return PolyDDSP(
         n_voices=voices, use_z=use_z, use_noise=noise, use_reverb=reverb,
+        global_noise=global_noise,
         n_harmonics=4, z_dim=4, reverb_len=129,
         gru_hidden=16, mlp_hidden=16, mlp_layers=1, pitch_source="cached_basic_pitch",
     ).eval()
@@ -102,8 +103,9 @@ def run_chunks(model, sizes):
 @pytest.mark.parametrize("use_z,noise,reverb", [(True, True, True), (True, False, False), (False, True, True)])
 @pytest.mark.parametrize("sizes", [(1,), (13, 51, 0, 197), (256,)])
 @pytest.mark.parametrize("trained_voices", [1, 2])
-def test_adapter_output_and_events_are_independent_of_input_chunking(use_z, noise, reverb, sizes, trained_voices):
-    model = tiny_model(use_z, noise, reverb, voices=trained_voices)
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_adapter_output_and_events_are_independent_of_input_chunking(use_z, noise, reverb, sizes, trained_voices, global_noise):
+    model = tiny_model(use_z, noise, reverb, voices=trained_voices, global_noise=global_noise)
     expected, reference_renderer, _ = run_chunks(model, (1027,))
     actual, renderer, instrument = run_chunks(model, sizes)
     np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-5)
@@ -184,6 +186,18 @@ def test_expanded_mono_noise_gate_preserves_normal_checkpoint_playback():
         assert not instrument.synth.gate_inactive_noise
     with MidiInstrument(tiny_model(voices=2), FakeRenderer(voices=10)) as instrument:
         assert not instrument.synth.gate_inactive_noise
+
+
+def test_expanded_mono_global_noise_uses_one_stream_and_no_voice_gate():
+    model = tiny_model(voices=1, global_noise=True)
+    with MidiInstrument(model, FakeRenderer(voices=10), noise_seed=17) as instrument:
+        instrument.process(256, [MidiEvent(0, "note_on", note=69, velocity=100)])
+        state = instrument._synthesis_state
+        assert not instrument.synth.gate_inactive_noise
+        assert state.hidden.shape[1] == 10
+        assert state.noise_hidden.shape[1] == 1
+        assert state.noise.overlap.shape[0] == 1
+        assert np.isfinite(instrument.finish()).all()
 
 
 def test_reference_features_match_offline_and_only_model_audio_is_returned(monkeypatch):

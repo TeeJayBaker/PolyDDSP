@@ -231,7 +231,8 @@ def test_render_multi_block_needs_the_carried_phase(monkeypatch: pytest.MonkeyPa
     assert (got - ref).abs().max().item() > 1e-3
 
 
-def test_render_multi_block_matches_single_block_with_noise() -> None:
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_render_multi_block_matches_single_block_with_noise(global_noise) -> None:
     """With noise on, multi-block render == single-block render bit-for-bit-ish.
 
     Valid because the filtered-noise synth is no longer inside the block loop:
@@ -241,7 +242,7 @@ def test_render_multi_block_matches_single_block_with_noise() -> None:
     draw identical — which is what makes the comparison meaningful rather than
     statistical.
     """
-    model = _tiny_model(use_noise=True, use_reverb=True)
+    model = _tiny_model(use_noise=True, use_reverb=True, global_noise=global_noise)
     audio, pitch, velocity = _cond(3 * SR)
     n_frames = audio.shape[-1] // HOP
 
@@ -259,8 +260,9 @@ def test_render_multi_block_matches_single_block_with_noise() -> None:
     assert (one - other).abs().max().item() > 1e-5
 
 
-def test_render_uses_checkpoint_scales_and_allows_overrides() -> None:
-    model = _tiny_model(use_noise=True, use_z=True)
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise) -> None:
+    model = _tiny_model(use_noise=True, use_z=True, global_noise=global_noise)
     model.inference_z_scale = 0.25
     model.inference_noise_scale = 0.5
     audio, pitch, velocity = _cond(SR)
@@ -366,14 +368,22 @@ def test_streaming_load_rejects_unmarked_or_unsupported_checkpoint(tmp_path, ver
         load_run(run / "best.pt")
 
 
-def test_streaming_load_accepts_supported_checkpoint(tmp_path):
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_streaming_load_accepts_supported_checkpoint(tmp_path, global_noise):
     from polyddsp.infer import load_run
 
-    source = _tiny_model()
+    source = _tiny_model(global_noise=global_noise, use_noise=True)
     run = _write_run_dir(tmp_path, source, checkpoint={
         "model": source.state_dict(), "streaming_version": PolyDDSP.STREAMING_VERSION,
     })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.experiment.model.use_noise = True
+    if global_noise:
+        cfg.model.global_noise = True
+    # The false case deliberately leaves the new field absent for old configs.
+    OmegaConf.save(cfg, run / "config.yaml")
     loaded, _ = load_run(run / "best.pt", require_streaming=True)
+    assert loaded.global_noise == global_noise
     for name, value in source.state_dict().items():
         torch.testing.assert_close(loaded.state_dict()[name], value)
 

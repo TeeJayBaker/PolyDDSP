@@ -155,6 +155,8 @@ class TrainState:
         parent = Path(cfg.run.out_dir).parent
         prefix = cfg.experiment.name + "_"
         suffix = "_" + cfg.experiment.dataset.pitch_cache_source
+        if cfg.model.get("global_noise", False):
+            suffix += "_global_noise"
         if parent.exists():
             candidates = sorted([
                 p for p in parent.iterdir()

@@ -45,7 +45,7 @@ class MidiInstrument:
         self.allocator = VoiceAllocator(renderer, pitch_bend_range=pitch_bend_range)
         self.synth = StreamingSynthesizer.from_model(
             model, noise_seed=noise_seed,
-            gate_inactive_noise=model.n_voices == 1 and self.n_voices > 1,
+            gate_inactive_noise=not model.global_noise and model.n_voices == 1 and self.n_voices > 1,
         ).eval()
         self.sample_rate, self.frame_hop = model.sr, model.frame_hop
         self.device = next(model.decoder.parameters()).device

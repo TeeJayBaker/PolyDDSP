@@ -549,6 +549,22 @@ compute.
   Default run names use `experiment_YYMMDDTHHmm_pitch-cache-source`, for example
   `guitarset_260930T0915_neutone-amt-nonstreaming`.
 
+Set `model.global_noise=true` to train one independent noise decoder for the
+whole mixture, conditioned on shared loudness and optional z. The voice decoder
+then predicts only harmonic amplitude and distribution. The default is `false`,
+which retains per-voice noise and existing checkpoint compatibility. For example:
+
+```bash
+uv run polyddsp-train experiment=jmemes model.global_noise=true
+```
+
+Default run folders gain a trailing `_global_noise`, e.g.
+`jmemes_261124T1200_ground-truth_global_noise`. Automatic resume (`run.fresh=false`)
+matches the selected noise architecture. File rendering and MIDI playback load
+the architecture from the run's saved config; both support the global noise
+decoder, including its separate recurrent state during streaming. This mode
+requires its own training or fine-tuning; it does not convert existing weights.
+
 ### Training logs
 
 Training logs locally to TensorBoard; no account or logging service is required.
