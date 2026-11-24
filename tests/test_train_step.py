@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 import pytest
+from omegaconf import OmegaConf
 from hydra import compose, initialize_config_dir
 
 from polyddsp.losses import MultiScaleSpectral
@@ -128,9 +129,9 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
     with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
         overrides = ["~local", "experiment=jmemes", "run.fresh=false"]
         if global_noise:
-            overrides.append("model.global_noise=true")
+            overrides.append("model.global_noise.enabled=true")
         cfg = compose(config_name="config", overrides=overrides)
-    assert cfg.model.global_noise == global_noise
+    assert cfg.model.global_noise.enabled == global_noise
     expected_suffix = "_ground-truth" + ("_global_noise" if global_noise else "")
     assert cfg.run.name.startswith("jmemes_")
     assert cfg.run.name.endswith(expected_suffix)
@@ -145,7 +146,20 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
         "jmemes_261123T1200_basic-pitch_global_noise",
         "mir-st500_261123T1200_ground-truth_global_noise",
     ):
-        (tmp_path / name).mkdir()
+        folder = tmp_path / name
+        folder.mkdir()
+        OmegaConf.save(
+            OmegaConf.create({"model": {"global_noise": {"enabled": True, "harmonic_conditioning": True}}}),
+            folder / "config.yaml",
+        )
     assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
+    if global_noise:
+        # More recent independent-noise runs must not be resumed into the new GRU.
+        legacy = tmp_path / "jmemes_261123T1200_ground-truth_global_noise"
+        legacy.mkdir()
+        OmegaConf.save(OmegaConf.create({"model": {"global_noise": True}}), legacy / "config.yaml")
+        assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
+        cfg.model.global_noise.harmonic_conditioning = False
+        assert TrainState.out_dir_for(cfg) == legacy
     cfg.run.fresh = True
     assert TrainState.out_dir_for(cfg) == Path(cfg.run.out_dir)

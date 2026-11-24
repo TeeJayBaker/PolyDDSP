@@ -13,6 +13,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 from tensorboard.plugins.custom_scalar import layout_pb2
+from tensorboard.plugins.hparams import metadata as hp_metadata
 
 import polyddsp.train as training
 from polyddsp.midi_synthesis import synthesize_midi
@@ -65,6 +66,87 @@ def test_scalars_config_and_jsonl(tmp_path):
         {"step": 10, "val/fad": 0.75, "val/clap_fd_val_only": 0.125},
         {"step": 11, "val/final/fad": 0.625},
     ]
+
+
+@pytest.mark.parametrize("noise,expected_mode,expected_conditioning", [
+    ({"enabled": False, "harmonic_conditioning": True}, "per_voice", False),
+    ({"enabled": True, "harmonic_conditioning": True}, "global", True),
+    ({"enabled": True, "harmonic_conditioning": False}, "global", False),
+    (True, "global", False),
+])
+def test_hparams_metadata_and_checkpoint_metric_use_existing_run(
+    tmp_path, monkeypatch, noise, expected_mode, expected_conditioning,
+):
+    monkeypatch.setattr("polyddsp.hparams.code_provenance", lambda: {"git_commit": "abc123", "git_dirty": True})
+    cfg = _config()
+    cfg.model.global_noise = noise
+    cfg.experiment = {"name": "guitarset", "model": {"n_voices": 6, "use_z": True, "use_reverb": False}}
+    logger = TensorBoardLogger(cfg, tmp_path)
+    logger.log_metrics(10, {"mss": 0.5})
+    state = training.TrainState(step=10, best_metric=0.4, best_step=5)
+    logger.log_best(state)
+    logger.log_best(state)  # no duplicate point on unchanged checkpoint selection
+    logger.close()
+
+    events = _events(tmp_path)
+    tags = events.PluginTagToContent("hparams")
+    start = hp_metadata.parse_session_start_info_plugin_data(tags[hp_metadata.SESSION_START_INFO_TAG])
+    experiment = hp_metadata.parse_experiment_plugin_data(tags[hp_metadata.EXPERIMENT_TAG])
+    assert start.hparams["dataset"].string_value == "guitarset"
+    assert start.hparams["voices"].number_value == 6
+    assert start.hparams["noise_mode"].string_value == expected_mode
+    assert start.hparams["harmonic_conditioning"].WhichOneof("kind") == "bool_value"
+    assert start.hparams["harmonic_conditioning"].bool_value == expected_conditioning
+    assert start.hparams["git_dirty"].bool_value
+    assert start.hparams["git_commit"].string_value == "abc123"
+    assert "val/final/fad_val_only" in {m.name.tag for m in experiment.metric_infos}
+    assert "hparams/best_val_mss" in {m.name.tag for m in experiment.metric_infos}
+    assert len(events.Scalars("val/mss")) == 1
+    best, = events.Scalars("hparams/best_val_mss")
+    assert best.value == pytest.approx(0.4)
+    assert not any(path.is_dir() for path in (tmp_path / "tensorboard").iterdir())
+
+
+def test_hparams_resume_keeps_initial_identity_and_records_session_provenance(tmp_path, monkeypatch):
+    revisions = iter([{"git_commit": "first", "git_dirty": False}, {"git_commit": "second", "git_dirty": True}])
+    monkeypatch.setattr("polyddsp.hparams.code_provenance", lambda: next(revisions))
+    TensorBoardLogger(_config(), tmp_path).close()
+    TensorBoardLogger(_config(), tmp_path, purge_step=10).close()
+    document = json.loads((tmp_path / "run_metadata.json").read_text())
+    assert document["hparams"]["git_commit"] == "first"
+    assert [entry["git_commit"] for entry in document["sessions"]] == ["first", "second"]
+    assert document["sessions"][1]["resume_step"] == 10
+    tags = _events(tmp_path).PluginTagToContent("hparams")
+    start = hp_metadata.parse_session_start_info_plugin_data(tags[hp_metadata.SESSION_START_INFO_TAG])
+    assert start.hparams["git_commit"].string_value == "first"
+
+
+def test_hparams_backfill_preserves_scalar_history_and_is_idempotent(tmp_path):
+    from torch.utils.tensorboard import SummaryWriter
+    from polyddsp.hparams import backfill_run
+
+    cfg = _config()
+    cfg.model.global_noise = True  # historical independent decoder, no new flag
+    OmegaConf.save(cfg, tmp_path / "config.yaml")
+    with SummaryWriter(str(tmp_path / "tensorboard")) as writer:
+        writer.add_scalar("val/mss", 0.8, 10)
+        writer.add_scalar("val/mss", 0.5, 20)
+        writer.add_scalar("val/final/fad", 0.4, 20)
+    torch.save({"step": 20, "best_metric": 0.5, "model": {"weight": torch.ones(2)}}, tmp_path / "last.pt")
+    assert backfill_run(tmp_path)
+    events = _events(tmp_path)
+    assert [(e.step, e.value) for e in events.Scalars("val/mss")] == [(10, pytest.approx(0.8)), (20, 0.5)]
+    assert len(events.Scalars("val/final/fad")) == 1
+    best, = events.Scalars("hparams/best_val_mss")
+    assert best.value == 0.5
+    tags = events.PluginTagToContent("hparams")
+    start = hp_metadata.parse_session_start_info_plugin_data(tags[hp_metadata.SESSION_START_INFO_TAG])
+    assert start.hparams["noise_mode"].string_value == "global"
+    assert not start.hparams["harmonic_conditioning"].bool_value
+    assert start.hparams["git_commit"].string_value == "unknown"
+    assert "git_dirty" not in start.hparams
+    assert not backfill_run(tmp_path)
+    assert len(_events(tmp_path).Scalars("hparams/best_val_mss")) == 1
 
 
 class _AudioModel(torch.nn.Module):

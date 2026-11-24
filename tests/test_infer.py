@@ -368,22 +368,31 @@ def test_streaming_load_rejects_unmarked_or_unsupported_checkpoint(tmp_path, ver
         load_run(run / "best.pt")
 
 
-@pytest.mark.parametrize("global_noise", [False, True])
-def test_streaming_load_accepts_supported_checkpoint(tmp_path, global_noise):
+@pytest.mark.parametrize("global_noise,conditioning", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("layout", ["legacy", "nested"])
+def test_streaming_load_accepts_supported_checkpoint(tmp_path, global_noise, conditioning, layout):
     from polyddsp.infer import load_run
 
-    source = _tiny_model(global_noise=global_noise, use_noise=True)
+    source = _tiny_model(
+        global_noise=global_noise, use_noise=True, global_noise_harmonic_conditioning=conditioning,
+    )
     run = _write_run_dir(tmp_path, source, checkpoint={
         "model": source.state_dict(), "streaming_version": PolyDDSP.STREAMING_VERSION,
     })
     cfg = OmegaConf.load(run / "config.yaml")
     cfg.experiment.model.use_noise = True
-    if global_noise:
-        cfg.model.global_noise = True
+    if layout == "nested":
+        cfg.model.global_noise = {"enabled": global_noise, "harmonic_conditioning": conditioning}
+    else:
+        if global_noise:
+            cfg.model.global_noise = True
+        if conditioning:
+            cfg.model.global_noise_harmonic_conditioning = True
     # The false case deliberately leaves the new field absent for old configs.
     OmegaConf.save(cfg, run / "config.yaml")
     loaded, _ = load_run(run / "best.pt", require_streaming=True)
     assert loaded.global_noise == global_noise
+    assert loaded.global_noise_harmonic_conditioning == conditioning
     for name, value in source.state_dict().items():
         torch.testing.assert_close(loaded.state_dict()[name], value)
 

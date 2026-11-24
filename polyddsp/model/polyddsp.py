@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from omegaconf import DictConfig
 
+from polyddsp.config import global_noise_options
 from polyddsp.model.additive import AdditiveSynth
 from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
 from polyddsp.model.loudness import LoudnessExtractor
@@ -26,8 +27,8 @@ class PolyDDSP(nn.Module):
     so each voice gets its own (harm + noise) stem; stems sum into mix before
     reverb. With global_noise=True the voice decoder predicts only amplitude
     and harmonics; a separate decoder predicts one noise spectrum per frame
-    from mixture loudness and optional z. Both paths share the reconstruction
-    objective and feed the same reverb.
+    from mixture loudness, optional z, and (by default) summed harmonic
+    amplitudes. Both paths share the reconstruction objective and reverb.
     """
 
     # Version 1 uses trailing loudness/MFCC windows and per-frame z LayerNorm.
@@ -53,6 +54,7 @@ class PolyDDSP(nn.Module):
         use_noise: bool = True,
         pitch_source: str = "basic_pitch",
         global_noise: bool = False,
+        global_noise_harmonic_conditioning: bool = True,
     ) -> None:
         super().__init__()
         self.sr = sr
@@ -62,6 +64,7 @@ class PolyDDSP(nn.Module):
         self.use_reverb = use_reverb
         self.use_noise = use_noise
         self.global_noise = global_noise
+        self.global_noise_harmonic_conditioning = global_noise and global_noise_harmonic_conditioning
         # `load_run()` replaces these with the scales at which a checkpoint was
         # evaluated. They are ordinary attributes rather than state-dict buffers,
         # so bare and legacy model state dicts remain loadable without missing keys.
@@ -102,6 +105,9 @@ class PolyDDSP(nn.Module):
             mlp_hidden=mlp_hidden,
             mlp_layers=mlp_layers,
             use_z=use_z,
+            condition_on_harmonics=self.global_noise_harmonic_conditioning,
+            n_harmonics=n_harmonics,
+            sr=sr,
         ) if global_noise and use_noise else None
         self.additive = AdditiveSynth(
             sr=sr,
@@ -118,6 +124,7 @@ class PolyDDSP(nn.Module):
     def from_cfg(cls, cfg: DictConfig) -> "PolyDDSP":
         exp = cfg.experiment.model
         n_harmonics = exp.get("n_harmonics", cfg.model.n_harmonics)
+        global_noise, harmonic_conditioning = global_noise_options(cfg.model)
         return cls(
             sr=cfg.model.sr,
             frame_hop=cfg.model.frame_hop,
@@ -135,7 +142,8 @@ class PolyDDSP(nn.Module):
             use_reverb=exp.use_reverb,
             use_noise=exp.get("use_noise", True),
             pitch_source=exp.get("pitch_source", "basic_pitch"),
-            global_noise=cfg.model.get("global_noise", False),
+            global_noise=global_noise,
+            global_noise_harmonic_conditioning=harmonic_conditioning,
         )
 
     def _synthesise(
@@ -180,11 +188,14 @@ class PolyDDSP(nn.Module):
         # Per-voice harmonic synth (already vectorised across V).
         audio_harm = self.additive(pitch=pitch, harm_dist=harm_dist, amp_v=amp_v)
 
-        # Global noise uses mixture conditioning only. Otherwise batch-fold
-        # voices into the stateless synth and sum their independent waveforms.
+        # Global noise uses mixture features and optional harmonic predictions.
+        # Otherwise batch-fold voices and sum their independent noise waveforms.
         if self.use_noise:
             if self.noise_decoder is not None:
-                noise_mags = self.noise_decoder(loudness, z, z_scale)
+                noise_mags = self.noise_decoder(
+                    loudness, z, z_scale,
+                    harmonic_condition=self.noise_decoder.combine_harmonics(pitch, harm_dist, amp_v),
+                )
                 audio_noise = self.noise_synth(noise_mags, noise=noise)
             else:
                 B, V, T_frames, n_bands = noise_mags.shape
@@ -434,6 +445,9 @@ class PolyDDSP(nn.Module):
                 if self.noise_decoder is not None:
                     noise_mags, noise_h = self.noise_decoder.forward_with_state(
                         loudness[..., start:ahead], z_block, z_scale, noise_h, n_core,
+                        harmonic_condition=self.noise_decoder.combine_harmonics(
+                            pitch[..., start:ahead], harm_dist, amp_v,
+                        ),
                     )
                 noise_mag_blocks.append(noise_mags[..., :n_core, :])
             # Stash frame `end-1` before prepending: it is the next block's look-behind.

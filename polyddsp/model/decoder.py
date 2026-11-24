@@ -2,7 +2,8 @@
 
 The default voice decoder jointly predicts amplitude, harmonic distribution,
 and noise magnitudes from one GRU. Global-noise models omit its noise outputs
-and use a separate decoder conditioned on mixture loudness and optional z.
+and use a separate decoder conditioned on mixture loudness, optional z, and
+optionally the combined harmonic predictions.
 
 Voice fold is `(B,V,T,...) → (B*V, T, ...)` so the same weights process every
 voice slot. Voice identity is unstable (FIFO with eviction in `pitch.py`), so V
@@ -205,10 +206,11 @@ class VoiceDecoder(nn.Module):
 
 
 class GlobalNoiseDecoder(nn.Module):
-    """Mixture loudness and optional z → noise logits (B, T, n_bands).
+    """Mixture conditioning → noise logits (B, T, n_bands).
 
-    All learned layers belong to this decoder. It shares input conditioning
-    with the voice decoder, but receives no per-voice pitch or velocity.
+    An optional MLP embeds harmonic amplitudes summed across active voices.
+    Its output joins the loudness and optional z embeddings before the GRU.
+    Noise predictions never feed back into harmonic decoding.
     """
 
     def __init__(
@@ -219,14 +221,23 @@ class GlobalNoiseDecoder(nn.Module):
         mlp_hidden: int = 512,
         mlp_layers: int = 3,
         use_z: bool = False,
+        *,
+        condition_on_harmonics: bool = False,
+        n_harmonics: int = 60,
+        sr: int = 16_000,
     ) -> None:
         super().__init__()
         self.use_z = use_z
         self.n_bands = n_bands
+        self.condition_on_harmonics = condition_on_harmonics
+        self.n_harmonics = n_harmonics
+        self.sr = sr
         self.loud_mlp = _MLP(1, mlp_hidden, mlp_layers)
         if use_z:
             self.z_mlp = _MLP(z_dim, mlp_hidden, mlp_layers)
-        cat_dim = (1 + int(use_z)) * mlp_hidden
+        if condition_on_harmonics:
+            self.harmonic_mlp = _MLP(n_harmonics, mlp_hidden, mlp_layers)
+        cat_dim = (1 + int(use_z) + int(condition_on_harmonics)) * mlp_hidden
         self.gru = nn.GRU(cat_dim, gru_hidden, batch_first=True)
         for name, p in self.gru.named_parameters():
             if "weight_hh" in name:
@@ -236,13 +247,42 @@ class GlobalNoiseDecoder(nn.Module):
         self.post_mlp = _MLP(gru_hidden + cat_dim, mlp_hidden, mlp_layers)
         self.head = _glorot_dense(mlp_hidden, n_bands)
 
+    def combine_harmonics(
+        self,
+        pitch: torch.Tensor,
+        harm_dist: torch.Tensor,
+        amp_v: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Sum frame-rate harmonic amplitudes across active voices (B, T, H).
+
+        Use the harmonic synth's activation, Nyquist masking and normalization,
+        then weight by predicted voice amplitude. Harmonic indices are relative
+        to each voice's f0; this is a control summary, not a waveform or FFT.
+        Silent slots contribute zero, independent of their decoder predictions.
+        No detach: noise losses can also train the harmonic output head.
+        """
+        if not self.condition_on_harmonics:
+            return None
+        from polyddsp.model.noise import exp_sigmoid
+        from polyddsp.model.parity_ops import normalize_harmonics
+
+        distribution = normalize_harmonics(
+            exp_sigmoid(harm_dist), pitch.unsqueeze(-1), sample_rate=self.sr,
+        )
+        amplitudes = amp_v.unsqueeze(-1) * distribution
+        return torch.where(pitch.unsqueeze(-1) > 0, amplitudes, 0.0).sum(dim=1)
+
     def forward(
         self,
         loudness: torch.Tensor,
         z: torch.Tensor | None,
         z_scale: float = 1.0,
+        *,
+        harmonic_condition: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        noise, _ = self.forward_with_state(loudness, z, z_scale)
+        noise, _ = self.forward_with_state(
+            loudness, z, z_scale, harmonic_condition=harmonic_condition,
+        )
         return noise
 
     def forward_with_state(
@@ -252,6 +292,8 @@ class GlobalNoiseDecoder(nn.Module):
         z_scale: float = 1.0,
         hidden: torch.Tensor | None = None,
         n_core: int | None = None,
+        *,
+        harmonic_condition: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Decode frames, returning GRU state after the core, before lookahead."""
         count = loudness.shape[1]
@@ -261,6 +303,10 @@ class GlobalNoiseDecoder(nn.Module):
         feats = [self.loud_mlp(loudness.unsqueeze(-1))]
         if self.use_z:
             feats.append(self.z_mlp(z) * z_scale)
+        if self.condition_on_harmonics:
+            if harmonic_condition is None or harmonic_condition.shape != (*loudness.shape, self.n_harmonics):
+                raise ValueError("harmonic conditioning requires shape (batch, frames, n_harmonics)")
+            feats.append(self.harmonic_mlp(harmonic_condition))
         cat = torch.cat(feats, dim=-1)
         gru_out, next_hidden = self.gru(cat[:, :n_core], hidden)
         if count > n_core:

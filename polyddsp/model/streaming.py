@@ -195,6 +195,7 @@ class StreamingSynthesizer(nn.Module):
             if self.noise_decoder is not None:
                 noise_mags, noise_hidden = self.noise_decoder.forward_with_state(
                     loudness, z, self.z_scale, noise_hidden,
+                    harmonic_condition=self.noise_decoder.combine_harmonics(pitch, harmonics, amplitudes),
                 )
                 streams = B
             else:

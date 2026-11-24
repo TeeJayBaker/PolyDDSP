@@ -18,7 +18,9 @@ from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, ExponentialLR
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
+from polyddsp.config import global_noise_options
 from polyddsp.data import RawAudioDataset
+from polyddsp.hparams import start_run_metadata
 from polyddsp.losses import MultiScaleSpectral
 from polyddsp.midi_synthesis import render_pitch_image, synthesize_midi
 from polyddsp.model.polyddsp import PolyDDSP
@@ -155,13 +157,22 @@ class TrainState:
         parent = Path(cfg.run.out_dir).parent
         prefix = cfg.experiment.name + "_"
         suffix = "_" + cfg.experiment.dataset.pitch_cache_source
-        if cfg.model.get("global_noise", False):
+        global_noise, conditioning = global_noise_options(cfg.model)
+        if global_noise:
             suffix += "_global_noise"
         if parent.exists():
             candidates = sorted([
                 p for p in parent.iterdir()
                 if p.is_dir() and p.name.startswith(prefix) and p.name.endswith(suffix)
             ])
+            if global_noise:
+                # The folder suffix covers both global-noise decoder variants.
+                # Older configs omit this field and use independent noise.
+                candidates = [
+                    p for p in candidates
+                    if (p / "config.yaml").exists()
+                    and global_noise_options(OmegaConf.load(p / "config.yaml").model) == (global_noise, conditioning)
+                ]
             if candidates:
                 return candidates[-1]
         return Path(cfg.run.out_dir)
@@ -272,6 +283,7 @@ class TensorBoardLogger:
         self.cfg = cfg
         self.out_dir = out_dir
         self.writer = None
+        self._best_metric: float | None = None
         if cfg.tensorboard.enabled:
             from torch.utils.tensorboard import SummaryWriter
 
@@ -280,6 +292,7 @@ class TensorBoardLogger:
                 flush_secs=cfg.tensorboard.flush_secs,
                 purge_step=purge_step,
             )
+            start_run_metadata(cfg, out_dir, self.writer, resume_step=purge_step or 0)
             self.writer.add_text(
                 "config", f"```yaml\n{OmegaConf.to_yaml(cfg, resolve=True)}```",
                 global_step=purge_step or 0,
@@ -331,6 +344,12 @@ class TensorBoardLogger:
         flat["step"] = step
         self.jsonl.write(json.dumps(flat) + "\n")
         self.jsonl.flush()
+
+    def log_best(self, state: TrainState) -> None:
+        """Expose actual checkpoint selection separately from latest validation."""
+        if math.isfinite(state.best_metric) and state.best_metric != self._best_metric:
+            self.log_metrics(state.step, {"best_val_mss": state.best_metric}, prefix="hparams/")
+            self._best_metric = state.best_metric
 
     def log_audio_sample(
         self,
@@ -653,6 +672,7 @@ def main(cfg: DictConfig) -> None:
     logger = TensorBoardLogger(
         cfg, out_dir, purge_step=state.step if (out_dir / "last.pt").exists() else None,
     )
+    logger.log_best(state)
     ckpt = TopKCheckpoint(out_dir, k=cfg.train.ckpt_keep_top_k)
 
     train_loader = _make_loader(train_ds, cfg.train.batch_size, shuffle=True)
@@ -736,6 +756,7 @@ def main(cfg: DictConfig) -> None:
                     state, model, opt, sched, metrics["mss"],
                     z_scale=z_scale, noise_scale=noise_scale,
                 )
+                logger.log_best(state)
                 state.save(
                     out_dir / "last.pt", model, opt, sched,
                     z_scale=z_scale, noise_scale=noise_scale,

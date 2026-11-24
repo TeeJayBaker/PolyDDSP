@@ -549,13 +549,19 @@ compute.
   Default run names use `experiment_YYMMDDTHHmm_pitch-cache-source`, for example
   `guitarset_260930T0915_neutone-amt-nonstreaming`.
 
-Set `model.global_noise=true` to train one independent noise decoder for the
-whole mixture, conditioned on shared loudness and optional z. The voice decoder
-then predicts only harmonic amplitude and distribution. The default is `false`,
+Set `model.global_noise.enabled=true` to train one global noise decoder for the
+whole mixture. The voice decoder predicts only harmonic amplitude and
+distribution. Its predicted per-harmonic amplitudes are summed across active
+voices and passed through an MLP (Linear → LayerNorm → LeakyReLU(0.2)). That
+embedding is concatenated with shared loudness and optional z embeddings before
+the noise GRU. Noise-loss gradients also reach the harmonic decoder through
+this one-way connection; noise predictions do not feed the harmonic decoder.
+The summary groups partials by harmonic index, not by absolute frequency.
+The default for `model.global_noise.enabled` is `false`,
 which retains per-voice noise and existing checkpoint compatibility. For example:
 
 ```bash
-uv run polyddsp-train experiment=jmemes model.global_noise=true
+uv run polyddsp-train experiment=jmemes model.global_noise.enabled=true
 ```
 
 Default run folders gain a trailing `_global_noise`, e.g.
@@ -564,6 +570,10 @@ matches the selected noise architecture. File rendering and MIDI playback load
 the architecture from the run's saved config; both support the global noise
 decoder, including its separate recurrent state during streaming. This mode
 requires its own training or fine-tuning; it does not convert existing weights.
+Set `model.global_noise.harmonic_conditioning=false` to train the independent
+global noise variant instead (the default is `true` for new configs). Saved
+configs without this field retain the independent architecture when loaded.
+Automatic resume also matches this conditioning setting.
 
 ### Training logs
 
@@ -576,6 +586,29 @@ uv run tensorboard --logdir "${POLYDDSP_OUT_DIR:-outputs}"
 
 Open `http://localhost:6006`. Each run writes events under
 `<run.out_dir>/tensorboard/` (or the reused run directory when resuming):
+
+Use **HParams → Table View** to compare and filter runs by dataset, pitch
+source, voices, z, reverb, noise mode, harmonic conditioning, warmup settings,
+optimizer, learning rate, and model dimensions. The table includes the best
+checkpoint's validation MSS, latest validation metrics, and the final pooled
+and validation-only FAD/CLAP FD. Missing metrics remain blank. The table uses
+the same runs and scalar series as the existing dashboards.
+
+New runs record their initial Git revision and whether the working tree was
+dirty. `run_metadata.json` retains the initial table settings and a code
+provenance entry for each resumed training invocation. The full configuration
+is also available under **Text → config**. These are local files; HParams
+does not need a database or an external tracking account.
+
+To add the table to existing runs without retraining or rewriting their curves:
+
+```bash
+uv run python -m polyddsp.hparams --logdir "${POLYDDSP_OUT_DIR:-outputs}"
+```
+
+This adds metadata only to runs with existing TensorBoard event files, skips
+runs already annotated, and leaves historical Git revisions unknown. Older
+flat and current nested noise configurations are both supported.
 
 - Scalars retain the existing tags: `loss`, `val/<metric>`, and
   `val/final/<metric>`, at the same training/evaluation intervals.
