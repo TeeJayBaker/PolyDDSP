@@ -61,14 +61,18 @@ class FakeRenderer:
         self.closed = True
 
 
-def tiny_model(use_z=True, noise=True, reverb=True, voices=2, global_noise=False):
+def tiny_model(use_z=True, noise=True, reverb=True, voices=2, global_noise=False, correction=None):
     torch.manual_seed(83)
-    return PolyDDSP(
+    model = PolyDDSP(
         n_voices=voices, use_z=use_z, use_noise=noise, use_reverb=reverb,
         global_noise=global_noise,
+        correction_enabled=correction is not None, correction_predict_residual=bool(correction),
         n_harmonics=4, z_dim=4, reverb_len=129,
         gru_hidden=16, mlp_hidden=16, mlp_layers=1, pitch_source="cached_basic_pitch",
     ).eval()
+    if model.refiner is not None:
+        torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
+    return model
 
 
 def performance_events():
@@ -113,6 +117,18 @@ def test_adapter_output_and_events_are_independent_of_input_chunking(use_z, nois
     assert len(actual) == 1088 + (128 if reverb else 0)
     assert instrument.sample_position == renderer.position == 1088
     assert len(instrument._loudness_state.audio_buffer[0]) < 512
+
+
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("trained_voices", [1, 2])
+def test_corrected_midi_playback_is_independent_of_callback_boundaries(residual, trained_voices):
+    model = tiny_model(voices=trained_voices, global_noise=True, correction=residual)
+    expected, _, _ = run_chunks(model, (1027,))
+    actual, _, instrument = run_chunks(model, (13, 51, 0, 197))
+    assert instrument.synth.refiner is model.refiner
+    assert instrument._synthesis_state.correction is not None
+    assert len(actual) == 1088 + 128
+    np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-5)
 
 
 @pytest.mark.parametrize("trained_voices", [1, 2])

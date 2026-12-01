@@ -149,7 +149,10 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
         folder = tmp_path / name
         folder.mkdir()
         OmegaConf.save(
-            OmegaConf.create({"model": {"global_noise": {"enabled": True, "harmonic_conditioning": True}}}),
+            OmegaConf.create({"model": {
+                "global_noise": {"enabled": global_noise, "harmonic_conditioning": True},
+                "refiner": {"enabled": True, "predict_residual": True},
+            }}),
             folder / "config.yaml",
         )
     assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
@@ -157,9 +160,59 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
         # More recent independent-noise runs must not be resumed into the new GRU.
         legacy = tmp_path / "jmemes_261123T1200_ground-truth_global_noise"
         legacy.mkdir()
-        OmegaConf.save(OmegaConf.create({"model": {"global_noise": True}}), legacy / "config.yaml")
+        OmegaConf.save(OmegaConf.create({"model": {
+            "global_noise": True,
+            "refiner": {"enabled": True, "predict_residual": True},
+        }}), legacy / "config.yaml")
         assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
         cfg.model.global_noise.harmonic_conditioning = False
         assert TrainState.out_dir_for(cfg) == legacy
     cfg.run.fresh = True
     assert TrainState.out_dir_for(cfg) == Path(cfg.run.out_dir)
+
+
+@pytest.mark.parametrize("mode", ["disabled", "residual", "direct"])
+def test_automatic_resume_matches_correction_mode(tmp_path, mode):
+    cfg = OmegaConf.create({
+        "run": {"fresh": False, "out_dir": str(tmp_path / "test_new_basic-pitch")},
+        "experiment": {"name": "test", "dataset": {"pitch_cache_source": "basic-pitch"}},
+        "model": {"refiner": {"enabled": mode != "disabled", "predict_residual": mode == "residual"}},
+    })
+    for index, candidate_mode in enumerate(("disabled", "residual", "direct")):
+        folder = tmp_path / f"test_{index}_basic-pitch"
+        folder.mkdir()
+        saved = OmegaConf.create({"model": {}})
+        if candidate_mode != "disabled":
+            saved.model.refiner = {"enabled": True, "predict_residual": candidate_mode == "residual"}
+        OmegaConf.save(saved, folder / "config.yaml")
+    expected = ("disabled", "residual", "direct").index(mode)
+    assert TrainState.out_dir_for(cfg) == tmp_path / f"test_{expected}_basic-pitch"
+
+
+def test_resume_rejects_same_shape_but_different_correction_mode(tmp_path):
+    cfg = OmegaConf.create({
+        "run": {"fresh": True, "out_dir": str(tmp_path)},
+        "model": {"refiner": {"enabled": True, "predict_residual": False}},
+    })
+    saved = OmegaConf.create({"model": {"refiner": {"enabled": True, "predict_residual": True}}})
+    OmegaConf.save(saved, tmp_path / "config.yaml")
+    torch.save({}, tmp_path / "last.pt")
+    with pytest.raises(ValueError, match="refiner settings differ"):
+        TrainState.resume_or_init(cfg, None, None, None)
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_train_step_updates_correction_and_ddsp(residual):
+    model = PolyDDSP(
+        n_harmonics=4, gru_hidden=16, mlp_hidden=16, mlp_layers=1,
+        use_noise=False, use_reverb=False, pitch_source="cached_basic_pitch",
+        correction_enabled=True, correction_predict_residual=residual,
+    )
+    batch = {"audio": torch.randn(1, 2048) * 0.1,
+             "pitch": torch.full((1, 1, 32), 220.0), "velocity": torch.ones(1, 1, 32)}
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    for _ in range(2):
+        loss = train_step(model, batch, MultiScaleSpectral(), optimizer)
+        assert torch.isfinite(loss)
+    assert model.refiner.stem.conv.weight.grad.abs().sum() > 0
+    assert model.decoder.head.weight.grad.abs().sum() > 0

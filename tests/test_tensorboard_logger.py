@@ -149,6 +149,32 @@ def test_hparams_backfill_preserves_scalar_history_and_is_idempotent(tmp_path):
     assert len(_events(tmp_path).Scalars("hparams/best_val_mss")) == 1
 
 
+@pytest.mark.parametrize("enabled,residual,mode", [(False, True, "disabled"), (True, True, "residual"), (True, False, "direct")])
+def test_hparams_record_correction_prediction_mode(enabled, residual, mode):
+    from polyddsp.hparams import collect_hparams
+
+    cfg = _config()
+    cfg.model.refiner = {"enabled": enabled, "predict_residual": residual}
+    values = collect_hparams(cfg)
+    assert values["refiner"] == enabled
+    assert values["correction_mode"] == mode
+
+
+def test_common_hparams_schema_includes_new_columns_without_an_extra_session(tmp_path):
+    from polyddsp.hparams import ensure_experiment_schema
+
+    ensure_experiment_schema(tmp_path)
+    path = tmp_path / "events.out.tfevents.hparams_schema"
+    original_time = path.stat().st_mtime_ns
+    ensure_experiment_schema(tmp_path)
+    assert path.stat().st_mtime_ns == original_time
+    events = EventAccumulator(str(tmp_path)).Reload()
+    tags = events.PluginTagToContent("hparams")
+    assert hp_metadata.SESSION_START_INFO_TAG not in tags
+    experiment = hp_metadata.parse_experiment_plugin_data(tags[hp_metadata.EXPERIMENT_TAG])
+    assert {"refiner", "correction_mode"} <= {info.name for info in experiment.hparam_infos}
+
+
 class _AudioModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -169,6 +195,30 @@ class _AudioModel(torch.nn.Module):
             "pitch": pitch,
             "velocity": velocity,
         }
+
+
+def test_corrected_audio_previews_keep_reverb_separate(tmp_path):
+    class CorrectedModel(_AudioModel):
+        def forward(self, audio, **kwargs):
+            uncorrected, aux = super().forward(audio, **kwargs)
+            delta = torch.full_like(uncorrected, 0.1)
+            aux.update(audio_uncorrected=uncorrected, audio_correction=delta)
+            return uncorrected + delta, aux
+
+    audio = torch.linspace(-0.5, 0.5, 160).repeat(2, 1)
+    logger = TensorBoardLogger(_config(), tmp_path)
+    logger.log_audio_sample(7, CorrectedModel(), [audio])
+    logger.close()
+    events = _events(tmp_path)
+    expected = {
+        "audio_uncorrected": audio[0].numpy(),
+        "audio_correction": np.full(160, 0.1),
+        "audio_wet": audio[0].numpy() * 0.625,
+    }
+    for tag, waveform in expected.items():
+        event, = events.Audio(f"val/last.pt/{tag}")
+        actual, _ = sf.read(io.BytesIO(event.encoded_audio_string))
+        np.testing.assert_allclose(actual, waveform, atol=2 / 32768)
 
 
 @pytest.mark.parametrize("dict_batch", [False, True])

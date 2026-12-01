@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from polyddsp.model.additive import AdditiveSynth
+from polyddsp.model.correction import CorrectionNetwork, CorrectionState
 from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
 from polyddsp.model.noise import FilteredNoise, NoiseState
 from polyddsp.model.parity_ops import scale_f0_hz
@@ -30,6 +31,7 @@ class SynthesisState:
     noise: NoiseState | None
     reverb: ReverbState | None
     noise_hidden: torch.Tensor | None = None
+    correction: CorrectionState | None = None
 
 
 class StreamingSynthesizer(nn.Module):
@@ -49,6 +51,7 @@ class StreamingSynthesizer(nn.Module):
         reverb: Reverb | None = None,
         *,
         noise_decoder: GlobalNoiseDecoder | None = None,
+        refiner: CorrectionNetwork | None = None,
         z_scale: float = 1.0,
         noise_scale: float = 1.0,
         noise_seed: int | None = None,
@@ -73,6 +76,7 @@ class StreamingSynthesizer(nn.Module):
         self.additive = additive
         self.noise_synth = noise_synth
         self.reverb = reverb
+        self.refiner = refiner
         self.z_scale = z_scale
         self.noise_scale = noise_scale
         self.noise_seed = noise_seed
@@ -89,6 +93,7 @@ class StreamingSynthesizer(nn.Module):
             model.noise_synth if model.use_noise else None,
             model.reverb if model.use_reverb else None,
             noise_decoder=model.noise_decoder,
+            refiner=model.refiner,
             z_scale=model.inference_z_scale, noise_scale=model.inference_noise_scale,
             noise_seed=noise_seed,
             gate_inactive_noise=gate_inactive_noise,
@@ -216,6 +221,9 @@ class StreamingSynthesizer(nn.Module):
         output = dry
         if self.reverb is not None and dry.shape[-1]:
             output, reverb_state = self.reverb.stream(dry, reverb_state)
+        correction_state = state.correction
+        if self.refiner is not None:
+            output, correction_state = self.refiner.stream(output, correction_state)
         keep = max(0, end - 1)
         next_state = SynthesisState(
             hidden.clone(), None if phase is None else phase.clone(),
@@ -223,6 +231,7 @@ class StreamingSynthesizer(nn.Module):
             context_amp[:, :, keep:].clone(), end - keep,
             harmonic_queue, noise_queue, noise_state, reverb_state,
             None if noise_hidden is None else noise_hidden.clone(),
+            correction_state,
         )
         return output, next_state
 
@@ -253,7 +262,10 @@ class StreamingSynthesizer(nn.Module):
         )
         if harmonic_queue.shape[-1] or noise_queue.shape[-1]:
             raise RuntimeError("unmatched harmonic/noise samples at end of stream")
-        if self.reverb is None:
-            return dry
-        output, reverb_state = self.reverb.stream(dry, state.reverb)
-        return torch.cat([output, self.reverb.flush(reverb_state, include_tail=include_tail)], dim=-1)
+        output = dry
+        if self.reverb is not None:
+            output, reverb_state = self.reverb.stream(dry, state.reverb)
+            output = torch.cat([output, self.reverb.flush(reverb_state, include_tail=include_tail)], dim=-1)
+        if self.refiner is not None:
+            output, _ = self.refiner.stream(output, state.correction)
+        return output

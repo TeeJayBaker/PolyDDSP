@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import math
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 
-from polyddsp.config import global_noise_options
+from polyddsp.config import refiner_options, global_noise_options
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +26,7 @@ _FIELDS = {
     "batch_size": float, "seed": float, "gru_hidden": float,
     "mlp_hidden": float, "harmonics": float, "precision": str,
     "git_commit": str, "git_dirty": bool,
+    "refiner": bool, "correction_mode": str,
 }
 _METRICS = {
     "hparams/best_val_mss": "Best checkpoint validation MSS",
@@ -58,6 +61,9 @@ def collect_hparams(cfg: DictConfig) -> dict:
     use_noise = OmegaConf.select(cfg, "experiment.model.use_noise", default=True)
     values["noise_mode"] = "disabled" if not use_noise else "global" if enabled else "per_voice"
     values["harmonic_conditioning"] = bool(use_noise and conditioning)
+    correction, residual = refiner_options(cfg.get("model", {}))
+    values["refiner"] = correction
+    values["correction_mode"] = "disabled" if not correction else "residual" if residual else "direct"
     return {key: value for key, value in values.items() if value is not None}
 
 
@@ -78,14 +84,9 @@ def code_provenance() -> dict:
         return {"git_commit": "unknown"}
 
 
-def write_hparams(writer, values: dict, *, trial_id: str, step: int = 0, historical: bool = False) -> None:
-    """Attach metadata to the existing run; reuse its scalar metric series.
-
-    SummaryWriter.add_hparams creates a child run and emits metric points.
-    Write the plugin summaries directly instead, preserving existing curves.
-    """
+def _experiment_summary():
     from tensorboard.compat.proto.summary_pb2 import Summary, SummaryMetadata
-    from tensorboard.plugins.hparams import api_pb2, metadata, plugin_data_pb2, summary_v2
+    from tensorboard.plugins.hparams import api_pb2, metadata, plugin_data_pb2
 
     types = {str: api_pb2.DATA_TYPE_STRING, bool: api_pb2.DATA_TYPE_BOOL, float: api_pb2.DATA_TYPE_FLOAT64}
     experiment = api_pb2.Experiment(
@@ -98,13 +99,49 @@ def write_hparams(writer, values: dict, *, trial_id: str, step: int = 0, histori
             info.domain_discrete.values.add(bool_value=False)
             info.domain_discrete.values.add(bool_value=True)
     data = plugin_data_pb2.HParamsPluginData(version=metadata.PLUGIN_DATA_VERSION, experiment=experiment)
-    definition = Summary(value=[Summary.Value(
+    return Summary(value=[Summary.Value(
         tag=metadata.EXPERIMENT_TAG,
         metadata=SummaryMetadata(plugin_data=SummaryMetadata.PluginData(
             plugin_name=metadata.PLUGIN_NAME, content=data.SerializeToString(),
         )),
     )])
-    writer.file_writer.add_summary(definition, global_step=step)
+
+
+def ensure_experiment_schema(logdir: Path) -> None:
+    """Keep the common schema at the log root, ahead of older run schemas.
+
+    TensorBoard picks one experiment definition. A root definition includes
+    newly added columns even when the oldest runs predate those features.
+    This file contains schema only, never run parameters or scalar data.
+    """
+    from tensorboard.compat.proto.event_pb2 import Event
+    from tensorboard.summary.writer.record_writer import RecordWriter
+
+    stream = io.BytesIO()
+    record = RecordWriter(stream)
+    record.write(Event(file_version="brain.Event:2").SerializeToString())
+    record.write(Event(summary=_experiment_summary()).SerializeToString())
+    record.flush()
+    payload = stream.getvalue()
+    path = logdir / "events.out.tfevents.hparams_schema"
+    if path.exists() and path.read_bytes() == payload:
+        return
+    logdir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=logdir, prefix=".hparams-schema-", delete=False) as pending:
+        pending.write(payload)
+        temporary = Path(pending.name)
+    temporary.replace(path)
+
+
+def write_hparams(writer, values: dict, *, trial_id: str, step: int = 0, historical: bool = False) -> None:
+    """Attach metadata to the existing run without creating metric points.
+
+    SummaryWriter.add_hparams creates a child run and emits metric points.
+    Write the plugin summaries directly instead, preserving existing curves.
+    """
+    from tensorboard.plugins.hparams import summary_v2
+
+    writer.file_writer.add_summary(_experiment_summary(), global_step=step)
     writer.file_writer.add_summary(summary_v2.hparams_pb(
         values, trial_id=trial_id, start_time_secs=0 if historical else time.time(),
     ), global_step=step)
@@ -117,6 +154,7 @@ def start_run_metadata(cfg: DictConfig, out_dir: Path, writer, *, resume_step: i
     run_metadata.json additionally identify code used by subsequent invocations.
     """
     path = out_dir / "run_metadata.json"
+    ensure_experiment_schema(out_dir.parent)
     provenance = code_provenance()
     if path.exists():
         document = json.loads(path.read_text())
@@ -169,6 +207,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--logdir", default="outputs", type=Path, help="parent of existing run folders")
     args = parser.parse_args(argv)
+    ensure_experiment_schema(args.logdir)
     count = 0
     for config in sorted(args.logdir.rglob("config.yaml")):
         if backfill_run(config.parent):

@@ -52,6 +52,9 @@ model:
   gru_hidden: 512
   mlp_hidden: 512
   mlp_layers: 3
+  refiner:
+    enabled: false
+    predict_residual: true
 
 optim:
   type: adam            # adam | adamw

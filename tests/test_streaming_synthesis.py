@@ -11,15 +11,19 @@ from polyddsp.model.polyddsp import PolyDDSP
 from polyddsp.model.streaming import StreamingSynthesizer
 
 
-def _model(voices=2, use_z=True, noise=True, reverb=True, bands=65, global_noise=False):
+def _model(voices=2, use_z=True, noise=True, reverb=True, bands=65, global_noise=False, correction=None):
     torch.manual_seed(61)
-    return PolyDDSP(
+    model = PolyDDSP(
         n_voices=voices, use_z=use_z, use_noise=noise, use_reverb=reverb,
         global_noise=global_noise,
+        correction_enabled=correction is not None, correction_predict_residual=bool(correction),
         n_harmonics=4, z_dim=4, noise_bands=bands, reverb_len=257,
         gru_hidden=16, mlp_hidden=16, mlp_layers=1,
         pitch_source="cached_basic_pitch",
     ).eval()
+    if model.refiner is not None:
+        torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
+    return model
 
 
 def _controls(model, frames=37):
@@ -59,6 +63,7 @@ def _stream(synth, controls, sizes, excitation=None):
 
 @pytest.mark.parametrize("sizes", [(1,), (7, 0, 3), (99,)])
 @pytest.mark.parametrize("global_noise", [False, True])
+@pytest.mark.parametrize("correction", [None, False, True])
 @pytest.mark.parametrize("voices,use_z,noise,reverb,bands", [
     (1, False, False, False, 9),
     (2, True, False, False, 9),
@@ -67,8 +72,8 @@ def _stream(synth, controls, sizes, excitation=None):
     (2, True, True, True, 65),
     (2, True, True, True, 257),  # noise compensation exceeds a control hop
 ])
-def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, bands, sizes, global_noise):
-    model = _model(voices, use_z, noise, reverb, bands, global_noise)
+def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, bands, sizes, global_noise, correction):
+    model = _model(voices, use_z, noise, reverb, bands, global_noise, correction)
     controls = _controls(model)
     noise_shape = (2, 37 * 64) if global_noise else (2, voices, 37 * 64)
     excitation = torch.rand(noise_shape) * 2 - 1 if noise else None
@@ -83,6 +88,8 @@ def test_streaming_core_matches_offline_controls(voices, use_z, noise, reverb, b
     if reverb:
         expected_dry, _ = model._synthesise(*controls, 0.5, 0.7, excitation)
         expected_full = model.reverb(F.pad(expected_dry, (0, model.reverb.reverb_len - 1)))
+        if model.refiner is not None:
+            expected_full = model.refiner(expected_full)
         full = torch.cat([*parts, synth.flush(state, include_tail=True)], dim=-1)
         torch.testing.assert_close(full, expected_full, rtol=1e-4, atol=1e-5)
 

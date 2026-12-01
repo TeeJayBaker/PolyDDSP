@@ -575,6 +575,38 @@ global noise variant instead (the default is `true` for new configs). Saved
 configs without this field retain the independent architecture when loaded.
 Automatic resume also matches this conditioning setting.
 
+The optional waveform correction network runs once on the mixed output after
+reverb, and trains jointly with DDSP under the same reconstruction loss:
+
+```yaml
+model:
+  refiner:
+    enabled: true
+    predict_residual: true
+```
+
+These are the defaults for new training configs. Set
+`model.refiner.predict_residual=false` for direct waveform prediction
+instead of `audio + correction`, or `model.refiner.enabled=false` to
+bypass it. Saved configs without this block load the original architecture.
+Automatic resume matches enabled/residual/direct settings without adding them
+to run folder names.
+
+The network is a causal 1D U-Net with widths 16/32/64, two stride-2 encoder
+stages, dilated bottleneck blocks, and matching decoder stages with encoder
+skip connections. Depthwise convolutions reduce its cost. Upsampling holds the
+latest available feature; it does not wait for future samples. Streaming
+retains convolution history and stride/upsampling alignment across arbitrary
+callback boundaries. It emits one sample per input sample, with no extra
+lookahead, and also processes the requested reverb tail. CPU processing time
+still counts against the audio callback budget.
+
+Residual mode initializes as an exact identity; direct mode has ordinary
+output initialization. Both are trained by comparing the final waveform to
+the original recording. The output is not restricted to a small correction.
+This is a new trained component: loading an old checkpoint does not add a
+trained refiner. File rendering blocks the correction network to bound memory.
+
 ### Training logs
 
 Training logs locally to TensorBoard; no account or logging service is required.
@@ -589,10 +621,13 @@ Open `http://localhost:6006`. Each run writes events under
 
 Use **HParams → Table View** to compare and filter runs by dataset, pitch
 source, voices, z, reverb, noise mode, harmonic conditioning, warmup settings,
-optimizer, learning rate, and model dimensions. The table includes the best
+correction-network mode, optimizer, learning rate, and model dimensions. The table includes the best
 checkpoint's validation MSS, latest validation metrics, and the final pooled
 and validation-only FAD/CLAP FD. Missing metrics remain blank. The table uses
 the same runs and scalar series as the existing dashboards.
+The shared column schema is recorded at the parent log directory. Restart
+TensorBoard after a schema update if newly added columns do not appear;
+historical rows may have blank values for columns introduced later.
 
 New runs record their initial Git revision and whether the working tree was
 dirty. `run_metadata.json` retains the initial table settings and a code
@@ -621,6 +656,8 @@ flat and current nested noise configurations are both supported.
   peak-normalized dry mix, and wet-only reverb. Periodic and final-model previews
   are labelled `val/last.pt/audio_*`; the best validation-MSS checkpoint is
   rendered at shutdown under `val/best.pt/audio_*`.
+  Correction-enabled models additionally log `audio_uncorrected` and
+  `audio_correction`; `audio_wet` continues to contain only the reverb contribution.
 - The resolved Hydra config appears in the Text tab under `config`.
 
 Resuming reuses the run's event directory and hides events at or beyond the

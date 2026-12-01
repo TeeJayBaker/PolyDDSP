@@ -2,7 +2,7 @@
 import pytest
 from omegaconf import OmegaConf
 
-from polyddsp.config import global_noise_options
+from polyddsp.config import refiner_options, global_noise_options
 
 
 @pytest.mark.parametrize("settings,expected", [
@@ -16,3 +16,13 @@ from polyddsp.config import global_noise_options
 ])
 def test_global_noise_configuration_compatibility(settings, expected):
     assert global_noise_options(OmegaConf.create(settings)) == expected
+
+
+@pytest.mark.parametrize("settings,expected", [
+    ({}, (False, False)),
+    ({"refiner": {"enabled": False, "predict_residual": True}}, (False, False)),
+    ({"refiner": {"enabled": True, "predict_residual": True}}, (True, True)),
+    ({"refiner": {"enabled": True, "predict_residual": False}}, (True, False)),
+])
+def test_correction_configuration_compatibility(settings, expected):
+    assert refiner_options(OmegaConf.create(settings)) == expected

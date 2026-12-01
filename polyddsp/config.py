@@ -18,3 +18,10 @@ def global_noise_options(model_cfg: DictConfig) -> tuple[bool, bool]:
         enabled = bool(noise)
         conditioning = bool(model_cfg.get("global_noise_harmonic_conditioning", False))
     return enabled, enabled and conditioning
+
+
+def refiner_options(model_cfg: DictConfig) -> tuple[bool, bool]:
+    """Missing in older checkpoints; the prediction mode matters only if on."""
+    correction = model_cfg.get("refiner", {})
+    enabled = bool(correction.get("enabled", False))
+    return enabled, enabled and bool(correction.get("predict_residual", True))

@@ -6,8 +6,9 @@ import torch
 import torch.nn as nn
 from omegaconf import DictConfig
 
-from polyddsp.config import global_noise_options
+from polyddsp.config import refiner_options, global_noise_options
 from polyddsp.model.additive import AdditiveSynth
+from polyddsp.model.correction import CorrectionNetwork
 from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
 from polyddsp.model.loudness import LoudnessExtractor
 from polyddsp.model.noise import FilteredNoise
@@ -29,6 +30,8 @@ class PolyDDSP(nn.Module):
     and harmonics; a separate decoder predicts one noise spectrum per frame
     from mixture loudness, optional z, and (by default) summed harmonic
     amplitudes. Both paths share the reconstruction objective and reverb.
+    An optional causal waveform U-Net corrects the mixed output after reverb,
+    using either residual addition or direct waveform prediction.
     """
 
     # Version 1 uses trailing loudness/MFCC windows and per-frame z LayerNorm.
@@ -55,6 +58,8 @@ class PolyDDSP(nn.Module):
         pitch_source: str = "basic_pitch",
         global_noise: bool = False,
         global_noise_harmonic_conditioning: bool = True,
+        correction_enabled: bool = False,
+        correction_predict_residual: bool = True,
     ) -> None:
         super().__init__()
         self.sr = sr
@@ -119,12 +124,14 @@ class PolyDDSP(nn.Module):
             frame_hop=frame_hop, n_bands=noise_bands, window_size=noise_window
         )
         self.reverb = Reverb(reverb_len=reverb_len) if use_reverb else None
+        self.refiner = CorrectionNetwork(correction_predict_residual) if correction_enabled else None
 
     @classmethod
     def from_cfg(cls, cfg: DictConfig) -> "PolyDDSP":
         exp = cfg.experiment.model
         n_harmonics = exp.get("n_harmonics", cfg.model.n_harmonics)
         global_noise, harmonic_conditioning = global_noise_options(cfg.model)
+        correction_enabled, correction_residual = refiner_options(cfg.model)
         return cls(
             sr=cfg.model.sr,
             frame_hop=cfg.model.frame_hop,
@@ -144,6 +151,8 @@ class PolyDDSP(nn.Module):
             pitch_source=exp.get("pitch_source", "basic_pitch"),
             global_noise=global_noise,
             global_noise_harmonic_conditioning=harmonic_conditioning,
+            correction_enabled=correction_enabled,
+            correction_predict_residual=correction_residual,
         )
 
     def _synthesise(
@@ -255,7 +264,12 @@ class PolyDDSP(nn.Module):
             self.inference_noise_scale if noise_scale is None else noise_scale,
             noise,
         )
-        return (self.reverb(mix) if self.use_reverb else mix), parts
+        out = self.reverb(mix) if self.use_reverb else mix
+        if self.refiner is not None:
+            corrected = self.refiner(out)
+            parts.update(audio_uncorrected=out, audio_correction=corrected - out)
+            out = corrected
+        return out, parts
 
     def _decode_block(
         self,
@@ -482,6 +496,17 @@ class PolyDDSP(nn.Module):
             dry = dry + audio_noise[..., :T_out] * noise_scale
 
         out = self.reverb(dry) if self.use_reverb else dry
+        if self.refiner is not None:
+            # Keep activation memory bounded for long recordings, retaining
+            # the same causal state protocol used in live playback.
+            corrected = torch.empty_like(out)
+            correction_state = None
+            for start in range(0, out.shape[-1], chunk_frames * hop):
+                end = min(start + chunk_frames * hop, out.shape[-1])
+                corrected[:, start:end], correction_state = self.refiner.stream(
+                    out[:, start:end], correction_state,
+                )
+            out = corrected
         T_in = audio.shape[-1]
         if out.shape[-1] < T_in:
             out = torch.cat([out, out.new_zeros(B, T_in - out.shape[-1])], dim=-1)

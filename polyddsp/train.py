@@ -18,7 +18,7 @@ from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, ExponentialLR
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from polyddsp.config import global_noise_options
+from polyddsp.config import refiner_options, global_noise_options
 from polyddsp.data import RawAudioDataset
 from polyddsp.hparams import start_run_metadata
 from polyddsp.losses import MultiScaleSpectral
@@ -165,14 +165,20 @@ class TrainState:
                 p for p in parent.iterdir()
                 if p.is_dir() and p.name.startswith(prefix) and p.name.endswith(suffix)
             ])
-            if global_noise:
-                # The folder suffix covers both global-noise decoder variants.
-                # Older configs omit this field and use independent noise.
-                candidates = [
-                    p for p in candidates
-                    if (p / "config.yaml").exists()
-                    and global_noise_options(OmegaConf.load(p / "config.yaml").model) == (global_noise, conditioning)
-                ]
+            # Names are identifiers; architecture choices live in saved config.
+            # Residual/direct correction share weight shapes, so name or shape
+            # checks alone cannot safely distinguish their checkpoints.
+            correction = refiner_options(cfg.model)
+            matches = []
+            for candidate in candidates:
+                saved_path = candidate / "config.yaml"
+                if not saved_path.exists():
+                    continue
+                saved = OmegaConf.load(saved_path).model
+                if (global_noise_options(saved) == (global_noise, conditioning)
+                        and refiner_options(saved) == correction):
+                    matches.append(candidate)
+            candidates = matches
             if candidates:
                 return candidates[-1]
         return Path(cfg.run.out_dir)
@@ -190,6 +196,9 @@ class TrainState:
         last = out_dir / "last.pt"
         state = cls()
         if last.exists():
+            saved_path = out_dir / "config.yaml"
+            if saved_path.exists() and refiner_options(OmegaConf.load(saved_path).model) != refiner_options(cfg.model):
+                raise ValueError("checkpoint refiner settings differ; use matching settings or a new run.out_dir")
             ckpt = torch.load(last, map_location="cpu", weights_only=True)
             model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["opt"])
@@ -388,8 +397,9 @@ class TensorBoardLogger:
         # Peak-normalize so the pre-reverb signal is audible even when the
         # model has learned a quiet dry mix that the reverb amplifies.
         dry_mix_norm = dry_mix / (max(abs(dry_mix.max()), abs(dry_mix.min())) + 1e-9) * 0.99
-        # The reverb returns dry + wet, so pred - dry_mix is the 100% wet tail.
-        wet_only = (pred[0].cpu().numpy() - dry_mix)
+        # Correction follows reverb. Keep its changes separate from the wet stem.
+        uncorrected = aux.get("audio_uncorrected", pred)[0, :T].cpu().numpy()
+        wet_only = uncorrected - dry_mix
         if log_component_rms:
             self.writer.add_scalar(
                 "val/component_rms/harmonic",
@@ -410,6 +420,9 @@ class TensorBoardLogger:
             f"{prefix}/audio_dry_mix_norm": dry_mix_norm,
             f"{prefix}/audio_wet": wet_only,
         }
+        if "audio_uncorrected" in aux:
+            clips[f"{prefix}/audio_uncorrected"] = uncorrected
+            clips[f"{prefix}/audio_correction"] = aux["audio_correction"][0, :T].cpu().numpy()
         if log_conditioning:
             clips["val/conditioning/synthesized_midi"] = synthesize_midi(
                 aux["pitch"][:1],

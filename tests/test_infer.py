@@ -261,8 +261,14 @@ def test_render_multi_block_matches_single_block_with_noise(global_noise) -> Non
 
 
 @pytest.mark.parametrize("global_noise", [False, True])
-def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise) -> None:
-    model = _tiny_model(use_noise=True, use_z=True, global_noise=global_noise)
+@pytest.mark.parametrize("correction", [None, False, True])
+def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise, correction) -> None:
+    model = _tiny_model(
+        use_noise=True, use_z=True, global_noise=global_noise,
+        correction_enabled=correction is not None, correction_predict_residual=bool(correction),
+    )
+    if model.refiner is not None:
+        torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
     model.inference_z_scale = 0.25
     model.inference_noise_scale = 0.5
     audio, pitch, velocity = _cond(SR)
@@ -282,6 +288,39 @@ def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise) -> Non
         z_scale=1.0, noise_scale=1.0,
     )
     assert (full - got).abs().max().item() > 1e-5
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_corrected_render_matches_full_forward_across_blocks(residual):
+    model = _tiny_model(use_reverb=True, correction_enabled=True, correction_predict_residual=residual)
+    torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
+    audio, pitch, velocity = _cond(4096)
+    with torch.no_grad():
+        expected, parts = model(audio, pitch=pitch, velocity=velocity)
+    actual = model.render(audio, pitch=pitch, velocity=velocity, chunk_frames=7)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(expected, parts["audio_uncorrected"] + parts["audio_correction"])
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_correction_checkpoint_restores_prediction_mode_and_audio(tmp_path, residual):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(correction_enabled=True, correction_predict_residual=residual)
+    torch.nn.init.normal_(source.refiner.output.weight, std=0.05)
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "streaming_version": source.STREAMING_VERSION,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.model.refiner = {"enabled": True, "predict_residual": residual}
+    OmegaConf.save(cfg, run / "config.yaml")
+    loaded, _ = load_run(run / "best.pt", require_streaming=True)
+    assert loaded.refiner.predict_residual == residual
+    audio, pitch, velocity = _cond(2048)
+    with torch.no_grad():
+        expected, _ = source(audio, pitch=pitch, velocity=velocity)
+        actual, _ = loaded(audio, pitch=pitch, velocity=velocity)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_decode_block_matches_voice_decoder() -> None:
