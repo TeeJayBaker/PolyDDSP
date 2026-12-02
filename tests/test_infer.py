@@ -9,7 +9,8 @@ import soundfile as sf
 import torch
 from omegaconf import OmegaConf
 
-from polyddsp.infer import _normalise_argv, main
+from polyddsp import preprocess
+from polyddsp.infer import _normalise_argv, main, pitch_features
 from polyddsp.model.additive import AdditiveSynth
 from polyddsp.model.parity_ops import scale_f0_hz
 from polyddsp.model.polyddsp import PolyDDSP
@@ -81,6 +82,86 @@ def test_normalise_argv_accepts_both_spellings() -> None:
     assert _normalise_argv(["out=a=b.wav"]) == ["--out", "a=b.wav"]
 
 
+def test_main_passes_pitch_encoder_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    def fake_render_file(**kwargs):  # type: ignore[no-untyped-def]
+        captured.update(kwargs)
+
+    monkeypatch.setattr("polyddsp.infer.render_file", fake_render_file)
+    main([
+        "--ckpt", "run/best.pt", "--input", "in.wav", "--out", "out.wav",
+        "--pitch-encoder", "neutone-amt-nonstreaming",
+        "--pitch-encoder-checkpoint", "amt.onnx",
+        "--z-scale", "0.25", "--noise-scale", "0.5",
+    ])
+
+    assert captured["pitch_encoder"] == "neutone-amt-nonstreaming"
+    assert captured["pitch_encoder_checkpoint"] == "amt.onnx"
+    assert captured["z_scale"] == 0.25
+    assert captured["noise_scale"] == 0.5
+
+
+def test_neutone_pitch_features_use_shared_preprocess_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    model_path = tmp_path / "amt.onnx"
+    model_path.touch()
+    cfg = OmegaConf.create({
+        "model": {"sr": SR, "frame_hop": HOP},
+        "experiment": {"model": {
+            "n_voices": V,
+        }},
+    })
+
+    class FakeAMT:
+        spec = type("Spec", (), {"sample_rate": 44_100})()
+        max_input_samples = None
+
+    amt_model = FakeAMT()
+    calls = {}
+
+    def fake_load(path, device):  # type: ignore[no-untyped-def]
+        calls["load"] = (path, device)
+        return amt_model
+
+    def fake_transcribe(audio_path, **kwargs):  # type: ignore[no-untyped-def]
+        calls["transcribe"] = (audio_path, kwargs)
+        shape = (kwargs["n_voices"], kwargs["target_frames"])
+        return torch.full(shape, 220.0), torch.full(shape, 0.5)
+
+    monkeypatch.setattr(preprocess, "load_neutone_amt_model", fake_load)
+    monkeypatch.setattr(preprocess, "neutone_amt_to_voices", fake_transcribe)
+
+    feats = pitch_features(
+        tmp_path / "in.wav",
+        cfg,
+        target_frames=17,
+        device="cpu",
+        pitch_encoder="neutone-amt-nonstreaming",
+        pitch_encoder_checkpoint=model_path,
+    )
+
+    assert calls["load"] == (model_path, "cpu")
+    _, kwargs = calls["transcribe"]
+    assert kwargs["sample_rate"] == SR
+    assert kwargs["target_hop"] == HOP
+    assert kwargs["model"] is amt_model
+    assert feats["pitch"].shape == (1, V, 17)
+    assert torch.all(feats["velocity"] == 0.5)
+
+
+def test_neutone_pitch_features_require_encoder_checkpoint() -> None:
+    cfg = OmegaConf.create({
+        "model": {"sr": SR, "frame_hop": HOP},
+        "experiment": {"model": {
+            "n_voices": V,
+        }},
+    })
+    with pytest.raises(SystemExit, match="pitch-encoder-checkpoint is required"):
+        pitch_features("in.wav", cfg, 10, pitch_encoder="neutone-amt-streaming")
+
+
 def test_render_single_block_matches_forward() -> None:
     """One block, no noise → render must reproduce forward exactly.
 
@@ -100,7 +181,7 @@ def test_render_single_block_matches_forward() -> None:
 @pytest.mark.parametrize(
     "n_voices,use_z",
     [
-        (1, False),  # V=1: MonoDecoder drops the velocity stream (use_velocity=False)
+        (1, False),  # V=1: VoiceDecoder drops the velocity stream (use_velocity=False)
         (V, False),
         (V, True),   # z is whole-file conditioning; blocks must slice it consistently
     ],
@@ -150,7 +231,8 @@ def test_render_multi_block_needs_the_carried_phase(monkeypatch: pytest.MonkeyPa
     assert (got - ref).abs().max().item() > 1e-3
 
 
-def test_render_multi_block_matches_single_block_with_noise() -> None:
+@pytest.mark.parametrize("global_noise", [False, True])
+def test_render_multi_block_matches_single_block_with_noise(global_noise) -> None:
     """With noise on, multi-block render == single-block render bit-for-bit-ish.
 
     Valid because the filtered-noise synth is no longer inside the block loop:
@@ -160,7 +242,7 @@ def test_render_multi_block_matches_single_block_with_noise() -> None:
     draw identical — which is what makes the comparison meaningful rather than
     statistical.
     """
-    model = _tiny_model(use_noise=True, use_reverb=True)
+    model = _tiny_model(use_noise=True, use_reverb=True, global_noise=global_noise)
     audio, pitch, velocity = _cond(3 * SR)
     n_frames = audio.shape[-1] // HOP
 
@@ -178,13 +260,75 @@ def test_render_multi_block_matches_single_block_with_noise() -> None:
     assert (one - other).abs().max().item() > 1e-5
 
 
-def test_decode_block_matches_mono_decoder() -> None:
-    """`PolyDDSP._decode_block` must be `MonoDecoder.forward` plus GRU threading.
+@pytest.mark.parametrize("global_noise", [False, True])
+@pytest.mark.parametrize("correction", [None, False, True])
+def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise, correction) -> None:
+    model = _tiny_model(
+        use_noise=True, use_z=True, global_noise=global_noise,
+        correction_enabled=correction is not None, correction_predict_residual=bool(correction),
+    )
+    if model.refiner is not None:
+        torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
+    model.inference_z_scale = 0.25
+    model.inference_noise_scale = 0.5
+    audio, pitch, velocity = _cond(SR)
+    n_frames = audio.shape[-1] // HOP
 
-    `_decode_block` re-runs the decoder's submodules by hand (to get at the GRU's
-    final hidden state, which `MonoDecoder.forward` discards and which
-    `decoder.py` is off-limits to change). Run over a whole clip with `h_0=None`
-    and no look-ahead frame it must be the same computation.
+    torch.manual_seed(1234)
+    ref, _ = model(audio, pitch=pitch, velocity=velocity)
+    torch.manual_seed(1234)
+    got = model.render(
+        audio, pitch=pitch, velocity=velocity, chunk_frames=n_frames + 1,
+    )
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    torch.manual_seed(1234)
+    full = model.render(
+        audio, pitch=pitch, velocity=velocity, chunk_frames=n_frames + 1,
+        z_scale=1.0, noise_scale=1.0,
+    )
+    assert (full - got).abs().max().item() > 1e-5
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_corrected_render_matches_full_forward_across_blocks(residual):
+    model = _tiny_model(use_reverb=True, correction_enabled=True, correction_predict_residual=residual)
+    torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
+    audio, pitch, velocity = _cond(4096)
+    with torch.no_grad():
+        expected, parts = model(audio, pitch=pitch, velocity=velocity)
+    actual = model.render(audio, pitch=pitch, velocity=velocity, chunk_frames=7)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(expected, parts["audio_uncorrected"] + parts["audio_correction"])
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_correction_checkpoint_restores_prediction_mode_and_audio(tmp_path, residual):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(correction_enabled=True, correction_predict_residual=residual)
+    torch.nn.init.normal_(source.refiner.output.weight, std=0.05)
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "streaming_version": source.STREAMING_VERSION,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.model.refiner = {"enabled": True, "predict_residual": residual}
+    OmegaConf.save(cfg, run / "config.yaml")
+    loaded, _ = load_run(run / "best.pt", require_streaming=True)
+    assert loaded.refiner.predict_residual == residual
+    audio, pitch, velocity = _cond(2048)
+    with torch.no_grad():
+        expected, _ = source(audio, pitch=pitch, velocity=velocity)
+        actual, _ = loaded(audio, pitch=pitch, velocity=velocity)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_decode_block_matches_voice_decoder() -> None:
+    """`PolyDDSP._decode_block` must be `VoiceDecoder.forward` plus GRU threading.
+
+    `_decode_block` delegates to the shared stateful decoder implementation.
+    Run over a whole clip with `h_0=None` and no look-ahead frame it must be
+    the same computation as an independent forward call.
     """
     for use_z in (False, True):
         model = _tiny_model(use_z=use_z, n_voices=V)
@@ -210,11 +354,17 @@ def test_render_length_matches_non_frame_aligned_input() -> None:
     assert torch.isfinite(out).all()
 
 
-def _write_run_dir(tmp_path: Path, model: PolyDDSP) -> Path:
+def _write_run_dir(
+    tmp_path: Path,
+    model: PolyDDSP,
+    *,
+    checkpoint: dict | None = None,
+    train: dict | None = None,
+) -> Path:
     """A minimal run directory: `best.pt` + the `config.yaml` train.py writes."""
     run = tmp_path / "run"
     run.mkdir()
-    torch.save({"model": model.state_dict()}, run / "best.pt")
+    torch.save(checkpoint or {"model": model.state_dict()}, run / "best.pt")
     kw = _tiny_kwargs()
     cfg = OmegaConf.create({
         # `${now:...}` is a Hydra-only resolver: keeping it here proves load_run
@@ -236,8 +386,91 @@ def _write_run_dir(tmp_path: Path, model: PolyDDSP) -> Path:
             },
         },
     })
+    if train is not None:
+        cfg.train = train
     OmegaConf.save(cfg, run / "config.yaml")
     return run
+
+
+@pytest.mark.parametrize("version", [None, 0, 999, "1", True])
+def test_streaming_load_rejects_unmarked_or_unsupported_checkpoint(tmp_path, version):
+    from polyddsp.infer import load_run
+
+    checkpoint = {"model": _tiny_model().state_dict()}
+    if version is not None:
+        checkpoint["streaming_version"] = version
+    run = _write_run_dir(tmp_path, _tiny_model(), checkpoint=checkpoint)
+    with pytest.raises(ValueError, match="not a verified streaming model"):
+        load_run(run / "best.pt", require_streaming=True)
+    # Existing offline inference keeps its legacy loading policy.
+    if version is None:
+        load_run(run / "best.pt")
+
+
+@pytest.mark.parametrize("global_noise,conditioning", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("layout", ["legacy", "nested"])
+def test_streaming_load_accepts_supported_checkpoint(tmp_path, global_noise, conditioning, layout):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(
+        global_noise=global_noise, use_noise=True, global_noise_harmonic_conditioning=conditioning,
+    )
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "streaming_version": PolyDDSP.STREAMING_VERSION,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.experiment.model.use_noise = True
+    if layout == "nested":
+        cfg.model.global_noise = {"enabled": global_noise, "harmonic_conditioning": conditioning}
+    else:
+        if global_noise:
+            cfg.model.global_noise = True
+        if conditioning:
+            cfg.model.global_noise_harmonic_conditioning = True
+    # The false case deliberately leaves the new field absent for old configs.
+    OmegaConf.save(cfg, run / "config.yaml")
+    loaded, _ = load_run(run / "best.pt", require_streaming=True)
+    assert loaded.global_noise == global_noise
+    assert loaded.global_noise_harmonic_conditioning == conditioning
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(loaded.state_dict()[name], value)
+
+
+def test_load_run_uses_explicit_checkpoint_scales(tmp_path: Path) -> None:
+    from polyddsp.infer import load_run
+
+    source = _tiny_model()
+    run = _write_run_dir(
+        tmp_path,
+        source,
+        checkpoint={
+            "model": source.state_dict(),
+            "step": 8_500,
+            "render_scales": {"z_scale": 0.25, "noise_scale": 0.75},
+        },
+    )
+    loaded, _ = load_run(run / "best.pt")
+    assert loaded.inference_z_scale == 0.25
+    assert loaded.inference_noise_scale == 0.75
+
+
+def test_load_run_recovers_legacy_scales_from_step_and_config(tmp_path: Path) -> None:
+    from polyddsp.infer import load_run
+
+    source = _tiny_model()
+    run = _write_run_dir(
+        tmp_path,
+        source,
+        checkpoint={"model": source.state_dict(), "step": 8_500},
+        train={
+            "steps": 10_000,
+            "z_warmup": {"enabled": True, "block_pct": 80, "ramp_pct": 10},
+            "noise_warmup": {"enabled": True, "block_pct": 80, "ramp_pct": 10},
+        },
+    )
+    loaded, _ = load_run(run / "best.pt")
+    assert loaded.inference_z_scale == 0.5
+    assert loaded.inference_noise_scale == 0.5
 
 
 def test_main_end_to_end(tmp_path: Path) -> None:

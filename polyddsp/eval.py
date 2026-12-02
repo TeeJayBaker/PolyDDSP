@@ -68,17 +68,19 @@ def main(cfg: DictConfig) -> None:
         raise SystemExit("Set `ckpt=path/to/ckpt.pt` on the CLI")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt_path = Path(cfg.ckpt)
+    run_cfg = cfg
     log.info("Loading %s", ckpt_path)
 
     # Reconstruct the architecture from the *run's* saved config, not the config
     # Hydra just composed from `configs/` + this CLI. Otherwise evaluating a run
     # trained with any non-default model setting silently builds a different
     # model unless every override is retyped here. Dataset and metric selection
-    # still come from the CLI config — only the architecture is pinned.
+    # still come from the CLI config; the architecture and source cache voice
+    # count are pinned to the saved run.
     if (ckpt_path.parent / "config.yaml").exists():
         from polyddsp.infer import load_run
 
-        model, _ = load_run(ckpt_path, device)
+        model, run_cfg = load_run(ckpt_path, device)
     else:
         log.warning(
             "no config.yaml in %s — rebuilding the model from the CLI-composed config. "
@@ -86,11 +88,14 @@ def main(cfg: DictConfig) -> None:
             "architecture will not match the checkpoint.",
             ckpt_path.parent,
         )
-        state = torch.load(ckpt_path, map_location="cpu")
+        state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         model = PolyDDSP.from_cfg(cfg).to(device)
         model.load_state_dict(state["model"])
 
-    pitch_cache_kind, pitch_cache_suffix, n_voices_for_cache = resolve_pitch_cache(cfg)
+    pitch_cache_kind, pitch_cache_suffix, n_voices_for_cache = resolve_pitch_cache(
+        run_cfg, source=cfg.experiment.dataset.get("pitch_cache_source", "basic-pitch"),
+    )
+    pitch_cache_source = cfg.experiment.dataset.get("pitch_cache_source", "basic-pitch")
 
     val_ds = RawAudioDataset(
         root=cfg.experiment.dataset.root,
@@ -100,9 +105,12 @@ def main(cfg: DictConfig) -> None:
         seed=cfg.run.seed,
         file_glob=cfg.experiment.dataset.file_glob,
         pitch_cache_kind=pitch_cache_kind,
+        pitch_cache_source=pitch_cache_source,
         pitch_cache_suffix=pitch_cache_suffix,
+        pitch_cache_root=cfg.experiment.dataset.get("pitch_cache_root"),
         f0_hop=cfg.model.frame_hop,
         n_voices=n_voices_for_cache,
+        max_voices=model.n_voices if n_voices_for_cache is not None else None,
     )
     loader = DataLoader(val_ds, batch_size=cfg.train.batch_size, shuffle=False, num_workers=4)
     refs, gens = _generate(model, loader, device)

@@ -1,18 +1,40 @@
 defaults:
+  - _self_
+  - optional local: default
   - experiment: guitarset
+  - override hydra/job_logging: stdout
 
 ckpt: null  # set on the eval CLI: `ckpt=outputs/<run>/best.pt`
+device: ${oc.select:run.devices.${experiment.name},auto} # auto | cpu | cuda | cuda:N
 
 run:
-  name: ${experiment.name}_${now:%Y%m%d_%H%M%S}
+  name: ${experiment.name}_${now:%y%m%dT%H%M}_${experiment.dataset.pitch_cache_source}${oc.select:run.noise_suffixes.${model.global_noise.enabled}}
+  # OmegaConf interpolates boolean resolver arguments as True / False.
+  noise_suffixes:
+    "False": ""
+    "True": _global_noise
   seed: 0
   out_dir: ${oc.env:POLYDDSP_OUT_DIR,outputs}/${run.name}
   data_root: ${oc.env:POLYDDSP_DATA_DIR,/data/polyddsp}
-  fresh: false
+  # Base directory for all pitch caches. Each source owns one child directory:
+  # data/<pitch-cache-source>/<experiment>/...
+  cache_root: ${oc.env:POLYDDSP_CACHE_DIR,./data}
+  pitch_cache_source: basic-pitch
+  devices:
+    guitarset: auto
+    gaps: auto
+    maestro: auto
+  fresh: true
 
 hydra:
+  # Do not let Hydra eagerly create a timestamped directory before `main()`.
+  # `TrainState.resume_or_init` creates `run.out_dir` after the dataset/cache
+  # checks and model construction have succeeded.
   run:
-    dir: ${run.out_dir}
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
 
 model:
   sr: 16000
@@ -21,12 +43,18 @@ model:
   n_harmonics: 100
   z_dim: 16
   noise_bands: 65
+  global_noise:
+    enabled: false   # one noise decoder for the entire mixture
+    harmonic_conditioning: true  # feed summed harmonic amplitudes into its GRU
   noise_window: 0       # 0 → window_size = ir_size = 2*(n_bands-1) (DDSP default)
   reverb_len: 48000     # DDSP solo_instrument.gin
-  loudness_n_fft: 512   # DDSP compute_loudness default
+  loudness_n_fft: 512   # trailing Hann window: 32 ms at 16 kHz
   gru_hidden: 512
   mlp_hidden: 512
   mlp_layers: 3
+  refiner:
+    enabled: false
+    predict_residual: true
 
 optim:
   type: adam            # adam | adamw
@@ -48,8 +76,16 @@ train:
   eval_cheap_every: 5000
   eval_full_every: 100000   # the FAD/CLAP battery is expensive; fire it once at the final step
   ckpt_keep_top_k: 3
-
-wandb:
-  project: polyddsp
-  entity: null
-  mode: online
+  z_warmup:
+    enabled: true
+    block_pct: 40
+    ramp_pct: 10
+  # Independent gate on the synthesized noise waveform. Its defaults match
+  # z warmup, but overriding z does not change the noise schedule.
+  noise_warmup:
+    enabled: true
+    block_pct: 40
+    ramp_pct: 10
+tensorboard:
+  enabled: true        # false disables event files/audio; log.jsonl is still written
+  flush_secs: 30       # background event-file flush interval

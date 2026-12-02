@@ -6,8 +6,10 @@ import torch
 import torch.nn as nn
 from omegaconf import DictConfig
 
+from polyddsp.config import refiner_options, global_noise_options
 from polyddsp.model.additive import AdditiveSynth
-from polyddsp.model.decoder import MonoDecoder
+from polyddsp.model.correction import CorrectionNetwork
+from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
 from polyddsp.model.loudness import LoudnessExtractor
 from polyddsp.model.noise import FilteredNoise
 from polyddsp.model.pitch import PitchEncoder
@@ -18,17 +20,23 @@ from polyddsp.model.z import ZEncoder
 class PolyDDSP(nn.Module):
     """End-to-end polyphonic DDSP model.
 
-    For V=1 (solo) the chain reduces to DDSP's solo_instrument recipe: one
+    By default, for V=1 the chain reduces to DDSP's solo_instrument recipe: one
     decoder emits joint (amp, harm_dist, noise_mags); harmonic + filtered-noise
     synths run; mix passes through a single learnable reverb IR.
 
     For V>1 the same decoder weights run on every voice slot via batch fold,
     so each voice gets its own (harm + noise) stem; stems sum into mix before
-    reverb. The shared decoder forces gradient coupling between heads — both
-    within a voice (amp/harm/noise share hidden state) and across voices (same
-    weights) — which prevents the IR-as-amplifier degeneracy that an earlier
-    design with one independent decoder per output head exhibited.
+    reverb. With global_noise=True the voice decoder predicts only amplitude
+    and harmonics; a separate decoder predicts one noise spectrum per frame
+    from mixture loudness, optional z, and (by default) summed harmonic
+    amplitudes. Both paths share the reconstruction objective and reverb.
+    An optional causal waveform U-Net corrects the mixed output after reverb,
+    using either residual addition or direct waveform prediction.
     """
+
+    # Version 1 uses trailing loudness/MFCC windows and per-frame z LayerNorm.
+    # Weight shapes alone cannot distinguish these from earlier feature semantics.
+    STREAMING_VERSION = 1
 
     def __init__(
         self,
@@ -48,6 +56,10 @@ class PolyDDSP(nn.Module):
         use_reverb: bool = True,
         use_noise: bool = True,
         pitch_source: str = "basic_pitch",
+        global_noise: bool = False,
+        global_noise_harmonic_conditioning: bool = True,
+        correction_enabled: bool = False,
+        correction_predict_residual: bool = True,
     ) -> None:
         super().__init__()
         self.sr = sr
@@ -56,6 +68,13 @@ class PolyDDSP(nn.Module):
         self.use_z = use_z
         self.use_reverb = use_reverb
         self.use_noise = use_noise
+        self.global_noise = global_noise
+        self.global_noise_harmonic_conditioning = global_noise and global_noise_harmonic_conditioning
+        # `load_run()` replaces these with the scales at which a checkpoint was
+        # evaluated. They are ordinary attributes rather than state-dict buffers,
+        # so bare and legacy model state dicts remain loadable without missing keys.
+        self.inference_z_scale = 1.0
+        self.inference_noise_scale = 1.0
 
         self.pitch_encoder = PitchEncoder(
             sr=sr,
@@ -73,7 +92,7 @@ class PolyDDSP(nn.Module):
         # to match DDSP's `RnnFcDecoder.input_keys = ('ld_scaled', 'f0_scaled')`.
         # Poly: per-voice velocity from BP `y_n[freq_idx]` is load-bearing.
         use_velocity = n_voices > 1
-        self.decoder = MonoDecoder(
+        self.decoder = VoiceDecoder(
             z_dim=z_dim,
             n_harmonics=n_harmonics,
             n_bands=noise_bands,
@@ -82,7 +101,19 @@ class PolyDDSP(nn.Module):
             mlp_layers=mlp_layers,
             use_z=use_z,
             use_velocity=use_velocity,
+            predict_noise=not global_noise,
         )
+        self.noise_decoder = GlobalNoiseDecoder(
+            z_dim=z_dim,
+            n_bands=noise_bands,
+            gru_hidden=gru_hidden,
+            mlp_hidden=mlp_hidden,
+            mlp_layers=mlp_layers,
+            use_z=use_z,
+            condition_on_harmonics=self.global_noise_harmonic_conditioning,
+            n_harmonics=n_harmonics,
+            sr=sr,
+        ) if global_noise and use_noise else None
         self.additive = AdditiveSynth(
             sr=sr,
             frame_hop=frame_hop,
@@ -93,11 +124,14 @@ class PolyDDSP(nn.Module):
             frame_hop=frame_hop, n_bands=noise_bands, window_size=noise_window
         )
         self.reverb = Reverb(reverb_len=reverb_len) if use_reverb else None
+        self.refiner = CorrectionNetwork(correction_predict_residual) if correction_enabled else None
 
     @classmethod
     def from_cfg(cls, cfg: DictConfig) -> "PolyDDSP":
         exp = cfg.experiment.model
         n_harmonics = exp.get("n_harmonics", cfg.model.n_harmonics)
+        global_noise, harmonic_conditioning = global_noise_options(cfg.model)
+        correction_enabled, correction_residual = refiner_options(cfg.model)
         return cls(
             sr=cfg.model.sr,
             frame_hop=cfg.model.frame_hop,
@@ -115,6 +149,10 @@ class PolyDDSP(nn.Module):
             use_reverb=exp.use_reverb,
             use_noise=exp.get("use_noise", True),
             pitch_source=exp.get("pitch_source", "basic_pitch"),
+            global_noise=global_noise,
+            global_noise_harmonic_conditioning=harmonic_conditioning,
+            correction_enabled=correction_enabled,
+            correction_predict_residual=correction_residual,
         )
 
     def _synthesise(
@@ -123,6 +161,9 @@ class PolyDDSP(nn.Module):
         velocity: torch.Tensor,
         loudness: torch.Tensor,
         z: torch.Tensor | None,
+        z_scale: float | None = 1.0,
+        noise_scale: float = 1.0,
+        noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict]:
         """Decoder and synthesisers for a block of frames, before reverb.
 
@@ -131,6 +172,8 @@ class PolyDDSP(nn.Module):
             velocity: (B, V, T_frames) in [0, 1]
             loudness: (B, T_frames) normalised A-weighted loudness
             z:        (B, T_frames, z_dim) or None when `use_z=False`
+            noise_scale: Multiplier on synthesized noise audio. At zero the
+                noise branch contributes neither signal nor upstream gradient.
 
         Returns `(mix, parts)` where `mix` is the dry harmonic+noise sum
         `(B, T_frames * frame_hop)` and `parts` holds the intermediates that
@@ -147,21 +190,31 @@ class PolyDDSP(nn.Module):
         # Synth always sees raw f0 in Hz so harmonic frequencies are correct.
         pitch_for_decoder = scale_f0_hz(pitch)
 
-        harm_dist, amp_v, noise_mags = self.decoder(pitch_for_decoder, velocity, loudness, z)
+        harm_dist, amp_v, noise_mags = self.decoder(
+            pitch_for_decoder, velocity, loudness, z, z_scale,
+        )
 
         # Per-voice harmonic synth (already vectorised across V).
         audio_harm = self.additive(pitch=pitch, harm_dist=harm_dist, amp_v=amp_v)
 
-        # Per-voice noise: batch-fold V into batch dim, run one stateless synth,
-        # sum the V independent realisations in time — matches the data-generating
-        # process for synthetic poly mixes (V independent solo recordings summed)
-        # and reduces to standard DDSP noise for V=1.
+        # Global noise uses mixture features and optional harmonic predictions.
+        # Otherwise batch-fold voices and sum their independent noise waveforms.
         if self.use_noise:
-            B, V, T_frames, n_bands = noise_mags.shape
-            noise_v = self.noise_synth(noise_mags.reshape(B * V, T_frames, n_bands))
-            T_samples = noise_v.shape[-1]
-            audio_noise = noise_v.reshape(B, V, T_samples).sum(dim=1)
+            if self.noise_decoder is not None:
+                noise_mags = self.noise_decoder(
+                    loudness, z, z_scale,
+                    harmonic_condition=self.noise_decoder.combine_harmonics(pitch, harm_dist, amp_v),
+                )
+                audio_noise = self.noise_synth(noise_mags, noise=noise)
+            else:
+                B, V, T_frames, n_bands = noise_mags.shape
+                excitation = None if noise is None else noise.reshape(B * V, T_frames * self.frame_hop)
+                noise_v = self.noise_synth(
+                    noise_mags.reshape(B * V, T_frames, n_bands), noise=excitation,
+                )
+                audio_noise = noise_v.reshape(B, V, noise_v.shape[-1]).sum(dim=1)
             audio_noise = audio_noise[..., : audio_harm.shape[-1]]
+            audio_noise = audio_noise * noise_scale
         else:
             audio_noise = torch.zeros_like(audio_harm)
 
@@ -175,6 +228,49 @@ class PolyDDSP(nn.Module):
         )
         return mix, parts
 
+    def synthesize(
+        self,
+        pitch: torch.Tensor,
+        velocity: torch.Tensor,
+        loudness: torch.Tensor,
+        z: torch.Tensor | None = None,
+        *,
+        z_scale: float | None = None,
+        noise_scale: float | None = None,
+        noise: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict]:
+        """Differentiable controls-to-audio path, without pitch/audio analysis.
+
+        pitch/velocity: (B, V, frames), pitch in Hz and velocity in [0, 1].
+        loudness: (B, frames), using the extractor's static normalized scale.
+        z: (B, frames, z_dim), required for z-enabled models. Optional noise is
+        explicit excitation shaped (B, V, frames * frame_hop), or
+        (B, frames * frame_hop) for global noise, for comparisons.
+        Cached controls, MIDI adapters, and AMT adapters share this boundary.
+        """
+        if pitch.ndim != 3 or velocity.shape != pitch.shape:
+            raise ValueError("pitch and velocity must have shape (batch, voices, frames)")
+        B, V, count = pitch.shape
+        if loudness.shape != (B, count):
+            raise ValueError("loudness must match the pitch frame grid")
+        if self.use_z and (z is None or z.shape != (B, count, self.decoder.z_dim)):
+            raise ValueError("z-enabled models require z with shape (batch, frames, z_dim)")
+        noise_shape = (B, count * self.frame_hop) if self.global_noise else (B, V, count * self.frame_hop)
+        if noise is not None and (not self.use_noise or noise.shape != noise_shape):
+            raise ValueError("explicit noise requires an enabled noise path and matching samples")
+        mix, parts = self._synthesise(
+            pitch, velocity, loudness, z,
+            self.inference_z_scale if z_scale is None else z_scale,
+            self.inference_noise_scale if noise_scale is None else noise_scale,
+            noise,
+        )
+        out = self.reverb(mix) if self.use_reverb else mix
+        if self.refiner is not None:
+            corrected = self.refiner(out)
+            parts.update(audio_uncorrected=out, audio_correction=corrected - out)
+            out = corrected
+        return out, parts
+
     def _decode_block(
         self,
         pitch_scaled: torch.Tensor,
@@ -183,20 +279,13 @@ class PolyDDSP(nn.Module):
         z: torch.Tensor | None,
         h_0: torch.Tensor | None,
         n_core: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`MonoDecoder.forward` with the GRU's hidden state threaded through.
+        z_scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """`VoiceDecoder.forward` with the GRU's hidden state threaded through.
 
-        `MonoDecoder.forward` drops the GRU's final hidden state (`gru_out, _ =
-        self.gru(cat)`), so calling it once per block would silently restart the
-        recurrence at every block boundary — the decoder outputs would then
-        differ from a whole-file pass no matter how exact the oscillator is.
-        Rather than change `decoder.py` (whose `forward` signature is what
-        training and the parity tests are written against), this method runs the
-        decoder's own submodules in exactly the order `MonoDecoder.forward` does
-        and threads `h_0` / `h_n` through `self.decoder.gru` itself. Everything
-        except the GRU is frame-wise, so nothing else needs state.
-        `tests/test_infer.py::test_decode_block_matches_mono_decoder` pins the
-        two paths together.
+        The regular decoder forward starts independent clips. This adapter uses
+        its shared forward_with_state implementation to retain the renderer's
+        recurrent state, without duplicating the decoder's learned computation.
 
         `n_core` frames are the block proper; any frames beyond that are the
         one-frame look-ahead `AdditiveSynth`'s amplitude upsampler needs. The
@@ -206,39 +295,11 @@ class PolyDDSP(nn.Module):
         its output at the look-ahead frame is the whole-file output there.
 
         Returns `(harm_dist, amp_v, noise_mags, h_n)` over *all* supplied frames.
+        noise_mags is None when a separate global noise decoder is used.
         """
-        from polyddsp.model.decoder import _modified_sigmoid, _stack_voice_features
-
-        dec = self.decoder
-        B, V, T = pitch_scaled.shape
-        vel_in = velocity if dec.use_velocity else None
-        feat_in = _stack_voice_features(pitch_scaled, vel_in, loudness, z if dec.use_z else None)
-
-        idx = 0
-        feats = [dec.f0_mlp(feat_in[..., idx:idx + 1])]
-        idx += 1
-        if dec.use_velocity:
-            feats.append(dec.vel_mlp(feat_in[..., idx:idx + 1]))
-            idx += 1
-        feats.append(dec.loud_mlp(feat_in[..., idx:idx + 1]))
-        idx += 1
-        if dec.use_z:
-            feats.append(dec.z_mlp(feat_in[..., idx:]))
-        cat = torch.cat(feats, dim=-1)
-
-        gru_core, h_n = dec.gru(cat[:, :n_core], h_0)
-        if T > n_core:
-            gru_ahead, _ = dec.gru(cat[:, n_core:], h_n)
-            gru_out = torch.cat([gru_core, gru_ahead], dim=1)
-        else:
-            gru_out = gru_core
-        post = dec.post_mlp(torch.cat([cat, gru_out], dim=-1))
-        head_out = dec.head(post)  # (B*V, T, 1+H+n_bands)
-
-        amp_v = _modified_sigmoid(head_out[..., 0]).reshape(B, V, T)
-        harm_dist = head_out[..., 1:1 + dec.n_harmonics].reshape(B, V, T, dec.n_harmonics)
-        noise_mags = head_out[..., 1 + dec.n_harmonics:].reshape(B, V, T, dec.n_bands)
-        return harm_dist, amp_v, noise_mags, h_n
+        return self.decoder.forward_with_state(
+            pitch_scaled, velocity, loudness, z, z_scale, h_0, n_core,
+        )
 
     def _conditioning(
         self,
@@ -266,12 +327,18 @@ class PolyDDSP(nn.Module):
         audio: torch.Tensor,
         pitch: torch.Tensor | None = None,
         velocity: torch.Tensor | None = None,
+        z_scale: float | None = None,
+        noise_scale: float | None = None,
     ) -> tuple[torch.Tensor, dict]:
+        if z_scale is None:
+            z_scale = self.inference_z_scale
+        if noise_scale is None:
+            noise_scale = self.inference_noise_scale
         pitch, velocity, loudness, z, bp_post = self._conditioning(audio, pitch, velocity)
 
-        mix, parts = self._synthesise(pitch, velocity, loudness, z)
-
-        out = self.reverb(mix) if self.use_reverb else mix
+        out, parts = self.synthesize(
+            pitch, velocity, loudness, z, z_scale=z_scale, noise_scale=noise_scale,
+        )
         out = out[..., : audio.shape[-1]]
 
         aux = dict(
@@ -291,6 +358,8 @@ class PolyDDSP(nn.Module):
         pitch: torch.Tensor | None = None,
         velocity: torch.Tensor | None = None,
         chunk_frames: int = 1000,
+        z_scale: float | None = None,
+        noise_scale: float | None = None,
     ) -> torch.Tensor:
         """Resynthesise arbitrary-length audio without a whole-file synth pass.
 
@@ -317,7 +386,8 @@ class PolyDDSP(nn.Module):
           own `chunk_frames * frame_hop` samples, identical to a whole-file
           pass.
         * **Filtered noise** runs *once*, whole-file, after the loop: only the
-          small `(B, V, T_frames, n_bands)` magnitudes are accumulated per block.
+          small `(B, V, T_frames, n_bands)` magnitudes are accumulated per block
+          (no voice dimension in global-noise mode, with its own GRU carry).
           `FilteredNoise` is `(B*V, T_frames, frame_hop)`-shaped internally
           (~192 MB at V=10 for five minutes, so it fits), and running it once
           avoids per-frame overlap-add seams at the block joins entirely.
@@ -339,6 +409,9 @@ class PolyDDSP(nn.Module):
                 `pitch_source="cached_basic_pitch"`.
             chunk_frames: frames of audio synthesised per block. The default
                 1000 frames is 4 s at 16 kHz / hop 64 — the training horizon.
+            z_scale, noise_scale: Optional overrides for the checkpoint's saved
+                inference scales. Fresh models and legacy checkpoints without a
+                recoverable warmup schedule default to 1.0.
         Returns:
             (B, T) — the same length as `audio`. Because synthesis works on whole
             frames, a trailing partial frame (`T % frame_hop`) is emitted as
@@ -346,6 +419,10 @@ class PolyDDSP(nn.Module):
         """
         if chunk_frames < 1:
             raise ValueError(f"chunk_frames must be >= 1, got {chunk_frames}")
+        if z_scale is None:
+            z_scale = self.inference_z_scale
+        if noise_scale is None:
+            noise_scale = self.inference_noise_scale
 
         from polyddsp.model.parity_ops import scale_f0_hz
 
@@ -359,6 +436,7 @@ class PolyDDSP(nn.Module):
         dry = audio.new_zeros(B, T_out)
         noise_mag_blocks: list[torch.Tensor] = []
         h: torch.Tensor | None = None
+        noise_h: torch.Tensor | None = None
         phase: torch.Tensor | None = None
         tail: tuple[torch.Tensor, torch.Tensor] | None = None  # decoder out at frame `start-1`
 
@@ -367,16 +445,25 @@ class PolyDDSP(nn.Module):
             n_core = end - start
             ahead = min(end + 1, total_frames)  # one look-ahead frame for the amp lattice
 
-            z_blk = z[:, start:ahead, :] if z is not None else None
+            z_block = z[:, start:ahead, :] if z is not None else None
             harm_dist, amp_v, noise_mags, h = self._decode_block(
                 pitch_scaled[..., start:ahead],
                 velocity[..., start:ahead],
                 loudness[..., start:ahead],
-                z_blk,
+                z_block,
                 h,
                 n_core,
+                z_scale,
             )
-            noise_mag_blocks.append(noise_mags[:, :, :n_core, :])
+            if self.use_noise:
+                if self.noise_decoder is not None:
+                    noise_mags, noise_h = self.noise_decoder.forward_with_state(
+                        loudness[..., start:ahead], z_block, z_scale, noise_h, n_core,
+                        harmonic_condition=self.noise_decoder.combine_harmonics(
+                            pitch[..., start:ahead], harm_dist, amp_v,
+                        ),
+                    )
+                noise_mag_blocks.append(noise_mags[..., :n_core, :])
             # Stash frame `end-1` before prepending: it is the next block's look-behind.
             next_tail = (harm_dist[:, :, n_core - 1:n_core, :], amp_v[:, :, n_core - 1:n_core])
 
@@ -399,13 +486,27 @@ class PolyDDSP(nn.Module):
             tail = next_tail
 
         if self.use_noise and noise_mag_blocks:
-            noise_mags = torch.cat(noise_mag_blocks, dim=2)
-            _, V, T_frames, n_bands = noise_mags.shape
-            noise_v = self.noise_synth(noise_mags.reshape(B * V, T_frames, n_bands))
-            audio_noise = noise_v.reshape(B, V, -1).sum(dim=1)
-            dry = dry + audio_noise[..., :T_out]
+            noise_mags = torch.cat(noise_mag_blocks, dim=-2)
+            if self.global_noise:
+                audio_noise = self.noise_synth(noise_mags)
+            else:
+                _, V, T_frames, n_bands = noise_mags.shape
+                noise_v = self.noise_synth(noise_mags.reshape(B * V, T_frames, n_bands))
+                audio_noise = noise_v.reshape(B, V, -1).sum(dim=1)
+            dry = dry + audio_noise[..., :T_out] * noise_scale
 
         out = self.reverb(dry) if self.use_reverb else dry
+        if self.refiner is not None:
+            # Keep activation memory bounded for long recordings, retaining
+            # the same causal state protocol used in live playback.
+            corrected = torch.empty_like(out)
+            correction_state = None
+            for start in range(0, out.shape[-1], chunk_frames * hop):
+                end = min(start + chunk_frames * hop, out.shape[-1])
+                corrected[:, start:end], correction_state = self.refiner.stream(
+                    out[:, start:end], correction_state,
+                )
+            out = corrected
         T_in = audio.shape[-1]
         if out.shape[-1] < T_in:
             out = torch.cat([out, out.new_zeros(B, T_in - out.shape[-1])], dim=-1)

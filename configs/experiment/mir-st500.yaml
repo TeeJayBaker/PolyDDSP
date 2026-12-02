@@ -1,0 +1,29 @@
+# @package _global_
+experiment:
+  name: mir-st500
+  dataset:
+    root: ${run.data_root}/MIR-ST500
+    file_glob: "Vocals/*_vocal.wav"
+    midi_glob: "**/*.mid"
+    pitch_cache_root: ${run.cache_root}/${run.pitch_cache_source}/mir-st500
+    pitch_cache_source: ${run.pitch_cache_source}
+
+  model:
+    n_voices: 1
+    use_z: true
+    use_reverb: true
+    use_noise: true
+    pitch_source: cached_basic_pitch
+  metrics:
+    primary: [loudness, multipitch, mss, mfcc, clap, fad]
+    multipitch: true
+    clap_prompt: "chinese pop vocals isolated"
+
+run:
+  pitch_cache_source: ground-truth
+
+train:
+  steps: 10000
+  batch_size: 2
+  eval_cheap_every: 500
+  eval_full_every: 1000000

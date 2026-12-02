@@ -16,9 +16,13 @@ from omegaconf import DictConfig, OmegaConf
 from torch.optim import Adam, AdamW
 from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, ExponentialLR
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
+from polyddsp.config import refiner_options, global_noise_options
 from polyddsp.data import RawAudioDataset
+from polyddsp.hparams import start_run_metadata
 from polyddsp.losses import MultiScaleSpectral
+from polyddsp.midi_synthesis import render_pitch_image, synthesize_midi
 from polyddsp.model.polyddsp import PolyDDSP
 from polyddsp.preprocess import resolve_pitch_cache
 
@@ -39,6 +43,31 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def resolve_device(requested: str) -> str:
+    """Resolve one training device from `auto | cpu | cuda | cuda:N`."""
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        device = torch.device(requested)
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid training device {requested!r}; expected auto, cpu, cuda, or cuda:N"
+        ) from exc
+    if device.type not in {"cpu", "cuda"} or (device.type == "cpu" and device.index is not None):
+        raise ValueError(
+            f"invalid training device {requested!r}; expected auto, cpu, cuda, or cuda:N"
+        )
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(f"training device {requested!r} requested, but CUDA is unavailable")
+        if device.index is not None and device.index >= torch.cuda.device_count():
+            raise ValueError(
+                f"training device {requested!r} does not exist; "
+                f"found {torch.cuda.device_count()} CUDA device(s)"
+            )
+    return str(device)
+
+
 def _unwrap(batch: Any) -> tuple[torch.Tensor, dict]:
     """Peel a dataset batch into (audio, model_kwargs).
 
@@ -57,6 +86,30 @@ def _unwrap(batch: Any) -> tuple[torch.Tensor, dict]:
     return batch, {}
 
 
+@dc.dataclass(frozen=True)
+class WarmupScaleScheduler:
+    total_steps: int
+    block_pct: float
+    ramp_pct: float
+
+    def __call__(self, step: int) -> float:
+        """Scale one synthesis path from 0 to 1 after an initial block."""
+        block_end = self.total_steps * self.block_pct / 100
+        ramp_end = block_end + self.total_steps * self.ramp_pct / 100
+        if step < block_end:
+            return 0.0
+        if step >= ramp_end or ramp_end == block_end:
+            return 1.0
+        return (step - block_end) / (ramp_end - block_end)
+
+
+ZScaleScheduler = WarmupScaleScheduler  # Backward-compatible import name.
+
+
+def _scale_at(scheduler: WarmupScaleScheduler | None, step: int) -> float:
+    return scheduler(step) if scheduler is not None else 1.0
+
+
 def train_step(
     model: PolyDDSP,
     batch: Any,
@@ -64,6 +117,8 @@ def train_step(
     opt: torch.optim.Optimizer,
     sched: torch.optim.lr_scheduler.LRScheduler | None = None,
     grad_clip: float = 1.0,
+    z_scale: float = 1.0,
+    noise_scale: float = 1.0,
 ) -> torch.Tensor:
     model.train()
     device = next(model.parameters()).device
@@ -72,7 +127,9 @@ def train_step(
     for k, v in model_kwargs.items():
         if isinstance(v, torch.Tensor):
             model_kwargs[k] = v.to(device)
-    audio_pred, _ = model(audio, **model_kwargs)
+    audio_pred, _ = model(
+        audio, z_scale=z_scale, noise_scale=noise_scale, **model_kwargs,
+    )
     loss = loss_fn(audio_pred, audio)
     opt.zero_grad(set_to_none=True)
     loss.backward()
@@ -99,8 +156,29 @@ class TrainState:
         # If a prior dir matching this experiment exists, reuse the most recent.
         parent = Path(cfg.run.out_dir).parent
         prefix = cfg.experiment.name + "_"
+        suffix = "_" + cfg.experiment.dataset.pitch_cache_source
+        global_noise, conditioning = global_noise_options(cfg.model)
+        if global_noise:
+            suffix += "_global_noise"
         if parent.exists():
-            candidates = sorted([p for p in parent.iterdir() if p.is_dir() and p.name.startswith(prefix)])
+            candidates = sorted([
+                p for p in parent.iterdir()
+                if p.is_dir() and p.name.startswith(prefix) and p.name.endswith(suffix)
+            ])
+            # Names are identifiers; architecture choices live in saved config.
+            # Residual/direct correction share weight shapes, so name or shape
+            # checks alone cannot safely distinguish their checkpoints.
+            correction = refiner_options(cfg.model)
+            matches = []
+            for candidate in candidates:
+                saved_path = candidate / "config.yaml"
+                if not saved_path.exists():
+                    continue
+                saved = OmegaConf.load(saved_path).model
+                if (global_noise_options(saved) == (global_noise, conditioning)
+                        and refiner_options(saved) == correction):
+                    matches.append(candidate)
+            candidates = matches
             if candidates:
                 return candidates[-1]
         return Path(cfg.run.out_dir)
@@ -118,7 +196,10 @@ class TrainState:
         last = out_dir / "last.pt"
         state = cls()
         if last.exists():
-            ckpt = torch.load(last, map_location="cpu")
+            saved_path = out_dir / "config.yaml"
+            if saved_path.exists() and refiner_options(OmegaConf.load(saved_path).model) != refiner_options(cfg.model):
+                raise ValueError("checkpoint refiner settings differ; use matching settings or a new run.out_dir")
+            ckpt = torch.load(last, map_location="cpu", weights_only=True)
             model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["opt"])
             sched.load_state_dict(ckpt["sched"])
@@ -129,15 +210,29 @@ class TrainState:
         OmegaConf.save(cfg, out_dir / "config.yaml")
         return state
 
-    def save(self, path: Path, model: PolyDDSP, opt: torch.optim.Optimizer, sched) -> None:
+    def save(
+        self,
+        path: Path,
+        model: PolyDDSP,
+        opt: torch.optim.Optimizer,
+        sched,
+        *,
+        z_scale: float,
+        noise_scale: float,
+    ) -> None:
         torch.save(
             {
                 "model": model.state_dict(),
+                "streaming_version": model.STREAMING_VERSION,
                 "opt": opt.state_dict(),
                 "sched": sched.state_dict(),
                 "step": self.step,
                 "best_metric": self.best_metric,
                 "best_step": self.best_step,
+                "render_scales": {
+                    "z_scale": float(z_scale),
+                    "noise_scale": float(noise_scale),
+                },
             },
             path,
         )
@@ -152,11 +247,24 @@ class TopKCheckpoint:
         self.k = k
         self.entries: list[tuple[float, int, Path]] = []
 
-    def maybe_save(self, state: TrainState, model, opt, sched, metric_value: float) -> bool:
+    def maybe_save(
+        self,
+        state: TrainState,
+        model,
+        opt,
+        sched,
+        metric_value: float,
+        *,
+        z_scale: float,
+        noise_scale: float,
+    ) -> bool:
         if any(metric_value >= e[0] for e in self.entries) and len(self.entries) >= self.k:
             return False
         path = self.out_dir / f"top_{state.step:08d}.pt"
-        state.save(path, model, opt, sched)
+        state.save(
+            path, model, opt, sched,
+            z_scale=z_scale, noise_scale=noise_scale,
+        )
         self.entries.append((metric_value, state.step, path))
         self.entries.sort(key=lambda e: e[0])
         if len(self.entries) > self.k:
@@ -169,44 +277,102 @@ class TopKCheckpoint:
             state.best_metric = metric_value
             state.best_step = state.step
             best = self.out_dir / "best.pt"
-            state.save(best, model, opt, sched)
+            state.save(
+                best, model, opt, sched,
+                z_scale=z_scale, noise_scale=noise_scale,
+            )
         return True
 
 
 # ---------------------------------------------------------------------- logger
 
 
-class WandbLogger:
-    def __init__(self, cfg: DictConfig, out_dir: Path) -> None:
-        import wandb
-
+class TensorBoardLogger:
+    def __init__(self, cfg: DictConfig, out_dir: Path, *, purge_step: int | None = None) -> None:
         self.cfg = cfg
         self.out_dir = out_dir
-        self.jsonl = (out_dir / "log.jsonl").open("a")
-        self.run = wandb.init(
-            project=cfg.wandb.project,
-            entity=cfg.wandb.entity,
-            mode=cfg.wandb.mode,
-            name=out_dir.name,
-            config=OmegaConf.to_container(cfg, resolve=True),
-            dir=str(out_dir),
-        )
+        self.writer = None
+        self._best_metric: float | None = None
+        if cfg.tensorboard.enabled:
+            from torch.utils.tensorboard import SummaryWriter
 
-    def log_step(self, step: int, loss: torch.Tensor) -> None:
+            self.writer = SummaryWriter(
+                log_dir=str(out_dir / "tensorboard"),
+                flush_secs=cfg.tensorboard.flush_secs,
+                purge_step=purge_step,
+            )
+            start_run_metadata(cfg, out_dir, self.writer, resume_step=purge_step or 0)
+            self.writer.add_text(
+                "config", f"```yaml\n{OmegaConf.to_yaml(cfg, resolve=True)}```",
+                global_step=purge_step or 0,
+            )
+            self.writer.add_custom_scalars({
+                "Training": {
+                    "Warmup scales": [
+                        "Multiline",
+                        ["train/z_scale", "train/noise_scale"],
+                    ],
+                },
+                "Validation": {
+                    "Component RMS": [
+                        "Multiline",
+                        [
+                            "val/component_rms/harmonic",
+                            "val/component_rms/noise",
+                        ],
+                    ],
+                },
+            })
+        self.jsonl = (out_dir / "log.jsonl").open("a")
+
+    def log_step(
+        self,
+        step: int,
+        loss: torch.Tensor,
+        *,
+        z_scale: float | None = None,
+        noise_scale: float | None = None,
+    ) -> None:
         payload = {"step": step, "loss": float(loss.item())}
-        self.run.log(payload, step=step)
+        if z_scale is not None:
+            payload["train/z_scale"] = float(z_scale)
+        if noise_scale is not None:
+            payload["train/noise_scale"] = float(noise_scale)
+        if self.writer is not None:
+            for tag, value in payload.items():
+                if tag != "step":
+                    self.writer.add_scalar(tag, value, global_step=step)
         self.jsonl.write(json.dumps(payload) + "\n")
         self.jsonl.flush()
 
     def log_metrics(self, step: int, metrics: dict, prefix: str = "val/") -> None:
         flat = {f"{prefix}{k}": float(v) for k, v in metrics.items()}
+        if self.writer is not None:
+            for tag, value in flat.items():
+                self.writer.add_scalar(tag, value, global_step=step)
         flat["step"] = step
-        self.run.log(flat, step=step)
         self.jsonl.write(json.dumps(flat) + "\n")
         self.jsonl.flush()
 
-    def log_audio_sample(self, step: int, model: PolyDDSP, val_loader: DataLoader) -> None:
-        import wandb
+    def log_best(self, state: TrainState) -> None:
+        """Expose actual checkpoint selection separately from latest validation."""
+        if math.isfinite(state.best_metric) and state.best_metric != self._best_metric:
+            self.log_metrics(state.step, {"best_val_mss": state.best_metric}, prefix="hparams/")
+            self._best_metric = state.best_metric
+
+    def log_audio_sample(
+        self,
+        step: int,
+        model: PolyDDSP,
+        val_loader: DataLoader,
+        checkpoint_label: str = "last.pt",
+        log_conditioning: bool = False,
+        log_component_rms: bool = True,
+        z_scale: float = 1.0,
+        noise_scale: float = 1.0,
+    ) -> None:
+        if self.writer is None:
+            return
 
         model.eval()
         with torch.no_grad():
@@ -217,7 +383,12 @@ class WandbLogger:
             for k, v in model_kwargs.items():
                 if isinstance(v, torch.Tensor):
                     model_kwargs[k] = v.to(device)[:1]
-            pred, aux = model(audio, **model_kwargs)
+            pred, aux = model(
+                audio,
+                z_scale=z_scale,
+                noise_scale=noise_scale,
+                **model_kwargs,
+            )
         sr = self.cfg.model.sr
         T = pred.shape[-1]
         harm = aux["audio_harm"][0, :T]
@@ -226,24 +397,56 @@ class WandbLogger:
         # Peak-normalize so the pre-reverb signal is audible even when the
         # model has learned a quiet dry mix that the reverb amplifies.
         dry_mix_norm = dry_mix / (max(abs(dry_mix.max()), abs(dry_mix.min())) + 1e-9) * 0.99
-        # The reverb returns dry + wet, so pred - dry_mix is the 100% wet tail.
-        wet_only = (pred[0].cpu().numpy() - dry_mix)
-        self.run.log(
-            {
-                "val/audio_ref": wandb.Audio(audio[0].cpu().numpy(), sample_rate=sr),
-                "val/audio_pred": wandb.Audio(pred[0].cpu().numpy(), sample_rate=sr),
-                "val/audio_harm": wandb.Audio(harm.cpu().numpy(), sample_rate=sr),
-                "val/audio_noise": wandb.Audio(noise.cpu().numpy(), sample_rate=sr),
-                "val/audio_dry_mix_norm": wandb.Audio(dry_mix_norm, sample_rate=sr),
-                "val/audio_wet": wandb.Audio(wet_only, sample_rate=sr),
-                "step": step,
-            },
-            step=step,
-        )
+        # Correction follows reverb. Keep its changes separate from the wet stem.
+        uncorrected = aux.get("audio_uncorrected", pred)[0, :T].cpu().numpy()
+        wet_only = uncorrected - dry_mix
+        if log_component_rms:
+            self.writer.add_scalar(
+                "val/component_rms/harmonic",
+                harm.square().mean().sqrt().item(),
+                global_step=step,
+            )
+            self.writer.add_scalar(
+                "val/component_rms/noise",
+                noise.square().mean().sqrt().item(),
+                global_step=step,
+            )
+        prefix = f"val/{checkpoint_label}"
+        clips = {
+            f"{prefix}/audio_ref": audio[0].cpu().numpy(),
+            f"{prefix}/audio_pred": pred[0].cpu().numpy(),
+            f"{prefix}/audio_harm": harm.cpu().numpy(),
+            f"{prefix}/audio_noise": noise.cpu().numpy(),
+            f"{prefix}/audio_dry_mix_norm": dry_mix_norm,
+            f"{prefix}/audio_wet": wet_only,
+        }
+        if "audio_uncorrected" in aux:
+            clips[f"{prefix}/audio_uncorrected"] = uncorrected
+            clips[f"{prefix}/audio_correction"] = aux["audio_correction"][0, :T].cpu().numpy()
+        if log_conditioning:
+            clips["val/conditioning/synthesized_midi"] = synthesize_midi(
+                aux["pitch"][:1],
+                aux["velocity"][:1],
+                sample_rate=sr,
+                frame_hop=self.cfg.model.frame_hop,
+                n_samples=T,
+            )[0].cpu().numpy()
+            self.writer.add_image(
+                "val/conditioning/pitches",
+                render_pitch_image(aux["pitch"][0], aux["velocity"][0]),
+                global_step=step,
+            )
+        for tag, clip in clips.items():
+            # Match the old PCM WAV previews: clip overloads, but retain the
+            # relative levels of all stems except the explicitly normalized mix.
+            self.writer.add_audio(tag, clip.clip(-1, 1)[None, :], global_step=step, sample_rate=sr)
 
     def close(self) -> None:
-        self.jsonl.close()
-        self.run.finish()
+        try:
+            self.jsonl.close()
+        finally:
+            if self.writer is not None:
+                self.writer.close()
 
 
 # ----------------------------------------------------------------- main loop
@@ -271,7 +474,15 @@ def _infinite(loader: DataLoader):
             yield batch
 
 
-def _evaluate_cheap(model, val_loader, sr: int, primary: list[str]) -> dict[str, float]:
+def _evaluate_cheap(
+    model,
+    val_loader,
+    sr: int,
+    primary: list[str],
+    *,
+    z_scale: float = 1.0,
+    noise_scale: float = 1.0,
+) -> dict[str, float]:
     """Run cheap per-sample metrics across the val loader and return mean values."""
     from polyddsp.metrics.clap import clap_cos
     from polyddsp.metrics.loudness import loudness_l1
@@ -296,13 +507,24 @@ def _evaluate_cheap(model, val_loader, sr: int, primary: list[str]) -> dict[str,
     model.eval()
     device = next(model.parameters()).device
     with torch.no_grad():
-        for batch in val_loader:
+        for batch in tqdm(
+            val_loader,
+            desc="validation",
+            unit="batch",
+            leave=False,
+            dynamic_ncols=True,
+        ):
             audio, model_kwargs = _unwrap(batch)
             audio = audio.to(device)
             for k, v in model_kwargs.items():
                 if isinstance(v, torch.Tensor):
                     model_kwargs[k] = v.to(device)
-            pred, _ = model(audio, **model_kwargs)
+            pred, _ = model(
+                audio,
+                z_scale=z_scale,
+                noise_scale=noise_scale,
+                **model_kwargs,
+            )
             for k in cheap_set:
                 vals = fns[k](audio, pred, sr=sr)
                 for name, arr in vals.items():
@@ -315,6 +537,9 @@ def _evaluate_full(
     loaders: list[DataLoader],
     sr: int,
     primary: list[str],
+    *,
+    z_scale: float = 1.0,
+    noise_scale: float = 1.0,
 ) -> dict[str, float]:
     """Pooled distributional metrics (CLAP-FD, FAD) across all provided loaders.
 
@@ -339,13 +564,24 @@ def _evaluate_full(
 
     with torch.no_grad():
         for li, loader in enumerate(loaders):
-            for batch in loader:
+            for batch in tqdm(
+                loader,
+                desc=f"full eval {li + 1}/{len(loaders)}",
+                unit="batch",
+                leave=False,
+                dynamic_ncols=True,
+            ):
                 audio, model_kwargs = _unwrap(batch)
                 audio = audio.to(device)
                 for k, v in model_kwargs.items():
                     if isinstance(v, torch.Tensor):
                         model_kwargs[k] = v.to(device)
-                pred, _ = model(audio, **model_kwargs)
+                pred, _ = model(
+                    audio,
+                    z_scale=z_scale,
+                    noise_scale=noise_scale,
+                    **model_kwargs,
+                )
                 pooled_refs.append(audio.cpu())
                 pooled_gens.append(pred.cpu())
                 # Convention: last loader = val (see main()).
@@ -374,9 +610,12 @@ def _evaluate_full(
 @hydra.main(config_path="../configs", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
     set_seed(cfg.run.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = resolve_device(str(cfg.get("device", "auto")))
 
-    pitch_cache_kind, pitch_cache_suffix, n_voices_for_cache = resolve_pitch_cache(cfg)
+    pitch_cache_kind, pitch_cache_suffix, n_voices_for_cache = resolve_pitch_cache(
+        cfg, source=cfg.experiment.dataset.get("pitch_cache_source", "basic-pitch"),
+    )
+    pitch_cache_source = cfg.experiment.dataset.get("pitch_cache_source", "basic-pitch")
 
     train_ds = RawAudioDataset(
         root=cfg.experiment.dataset.root,
@@ -386,9 +625,12 @@ def main(cfg: DictConfig) -> None:
         seed=cfg.run.seed,
         file_glob=cfg.experiment.dataset.file_glob,
         pitch_cache_kind=pitch_cache_kind,
+        pitch_cache_source=pitch_cache_source,
         pitch_cache_suffix=pitch_cache_suffix,
+        pitch_cache_root=cfg.experiment.dataset.get("pitch_cache_root"),
         f0_hop=cfg.model.frame_hop,
         n_voices=n_voices_for_cache,
+        max_voices=cfg.experiment.model.n_voices if n_voices_for_cache is not None else None,
     )
     val_ds = RawAudioDataset(
         root=cfg.experiment.dataset.root,
@@ -398,9 +640,12 @@ def main(cfg: DictConfig) -> None:
         seed=cfg.run.seed,
         file_glob=cfg.experiment.dataset.file_glob,
         pitch_cache_kind=pitch_cache_kind,
+        pitch_cache_source=pitch_cache_source,
         pitch_cache_suffix=pitch_cache_suffix,
+        pitch_cache_root=cfg.experiment.dataset.get("pitch_cache_root"),
         f0_hop=cfg.model.frame_hop,
         n_voices=n_voices_for_cache,
+        max_voices=cfg.experiment.model.n_voices if n_voices_for_cache is not None else None,
     )
     model = PolyDDSP.from_cfg(cfg).to(device)
 
@@ -419,11 +664,28 @@ def main(cfg: DictConfig) -> None:
         sched = CosineAnnealingWarmRestarts(opt, T_0=cfg.schedule.T_0, T_mult=cfg.schedule.T_mult)
     else:
         raise ValueError(f"unknown schedule.type: {sched_type}")
+    z_scheduler = None
+    if cfg.train.z_warmup.enabled:
+        z_scheduler = WarmupScaleScheduler(
+            total_steps=cfg.train.steps,
+            block_pct=cfg.train.z_warmup.block_pct,
+            ramp_pct=cfg.train.z_warmup.ramp_pct,
+        )
+    noise_scheduler = None
+    if cfg.train.noise_warmup.enabled:
+        noise_scheduler = WarmupScaleScheduler(
+            total_steps=cfg.train.steps,
+            block_pct=cfg.train.noise_warmup.block_pct,
+            ramp_pct=cfg.train.noise_warmup.ramp_pct,
+        )
     loss_fn = MultiScaleSpectral()
 
     state = TrainState.resume_or_init(cfg, model, opt, sched)
     out_dir = TrainState.out_dir_for(cfg)
-    logger = WandbLogger(cfg, out_dir)
+    logger = TensorBoardLogger(
+        cfg, out_dir, purge_step=state.step if (out_dir / "last.pt").exists() else None,
+    )
+    logger.log_best(state)
     ckpt = TopKCheckpoint(out_dir, k=cfg.train.ckpt_keep_top_k)
 
     train_loader = _make_loader(train_ds, cfg.train.batch_size, shuffle=True)
@@ -445,34 +707,78 @@ def main(cfg: DictConfig) -> None:
     start = time.time()
 
     # Step-0 eval: verifies cached annotations + val pipeline before any gradient
-    # step. The val/audio_ref + val/audio_harm pair is the pitch-correctness check
+    # step. The last.pt audio_ref + audio_harm pair is the pitch-correctness check
     # — at random init audio_harm should already be a buzzy chord at the audio's
     # pitches; if pitches don't match, the cache is wrong.
     if state.step == 0:
         log.info("running step-0 eval before training")
-        step0_metrics = _evaluate_cheap(model, val_loader, cfg.model.sr, primary)
+        z_scale = _scale_at(z_scheduler, state.step)
+        noise_scale = _scale_at(noise_scheduler, state.step)
+        step0_metrics = _evaluate_cheap(
+            model, val_loader, cfg.model.sr, primary,
+            z_scale=z_scale, noise_scale=noise_scale,
+        )
         logger.log_metrics(state.step, step0_metrics, prefix="val/")
-        logger.log_audio_sample(state.step, model, val_loader)
+        logger.log_audio_sample(
+            state.step, model, val_loader,
+            z_scale=z_scale, noise_scale=noise_scale,
+        )
 
+    progress = tqdm(
+        total=cfg.train.steps,
+        initial=min(state.step, cfg.train.steps),
+        desc=f"train {cfg.experiment.name}",
+        unit="step",
+        dynamic_ncols=True,
+    )
     try:
         for batch in _infinite(train_loader):
-            loss = train_step(model, batch, loss_fn, opt, sched, grad_clip=cfg.train.grad_clip)
-            # Logging every step costs a CUDA sync (`loss.item()`) + wandb call
+            z_scale = _scale_at(z_scheduler, state.step)
+            noise_scale = _scale_at(noise_scheduler, state.step)
+            loss = train_step(
+                model,
+                batch,
+                loss_fn,
+                opt,
+                sched,
+                grad_clip=cfg.train.grad_clip,
+                z_scale=z_scale,
+                noise_scale=noise_scale,
+            )
+            # Logging every step costs a CUDA sync (`loss.item()`) + summary write
             # + jsonl.flush; serialised against the next iter's H2D copy. Gate on
             # `train.log_every` so the GPU stays pipelined.
             if state.step % cfg.train.log_every == 0:
-                logger.log_step(state.step, loss)
+                logger.log_step(
+                    state.step, loss,
+                    z_scale=z_scale, noise_scale=noise_scale,
+                )
+                progress.set_postfix(loss=f"{loss.item():.4f}")
 
             if state.step > 0 and state.step % cfg.train.eval_cheap_every == 0:
-                metrics = _evaluate_cheap(model, val_loader, cfg.model.sr, primary)
+                metrics = _evaluate_cheap(
+                    model, val_loader, cfg.model.sr, primary,
+                    z_scale=z_scale, noise_scale=noise_scale,
+                )
                 logger.log_metrics(state.step, metrics, prefix="val/")
-                logger.log_audio_sample(state.step, model, val_loader)
-                ckpt.maybe_save(state, model, opt, sched, metrics["mss"])
-                state.save(out_dir / "last.pt", model, opt, sched)
+                logger.log_audio_sample(
+                    state.step, model, val_loader,
+                    z_scale=z_scale, noise_scale=noise_scale,
+                )
+                ckpt.maybe_save(
+                    state, model, opt, sched, metrics["mss"],
+                    z_scale=z_scale, noise_scale=noise_scale,
+                )
+                logger.log_best(state)
+                state.save(
+                    out_dir / "last.pt", model, opt, sched,
+                    z_scale=z_scale, noise_scale=noise_scale,
+                )
 
             if state.step > 0 and state.step % cfg.train.eval_full_every == 0:
                 full_metrics = _evaluate_full(
                     model, [eval_train_loader, val_loader], cfg.model.sr, primary,
+                    z_scale=z_scale, noise_scale=noise_scale,
                 )
                 if full_metrics:
                     logger.log_metrics(state.step, full_metrics, prefix="val/")
@@ -484,19 +790,69 @@ def main(cfg: DictConfig) -> None:
                     torch.cuda.empty_cache()
 
             state.step += 1
+            progress.update(1)
             if state.step >= cfg.train.steps:
                 break
     finally:
-        state.save(out_dir / "last.pt", model, opt, sched)
+        progress.close()
+        state.save(
+            out_dir / "last.pt", model, opt, sched,
+            z_scale=_scale_at(z_scheduler, state.step),
+            noise_scale=_scale_at(noise_scheduler, state.step),
+        )
         # Always log a final full eval on the last checkpoint so CLAP/FAD aren't
         # tied solely to the eval_full_every cadence.
         try:
-            final = _evaluate_full(model, [eval_train_loader, val_loader], cfg.model.sr, primary)
+            final = _evaluate_full(
+                model,
+                [eval_train_loader, val_loader],
+                cfg.model.sr,
+                primary,
+                z_scale=_scale_at(z_scheduler, state.step),
+                noise_scale=_scale_at(noise_scheduler, state.step),
+            )
             if final:
                 logger.log_metrics(state.step, final, prefix="val/final/")
         except Exception:  # noqa: BLE001 — never let final eval mask training errors
             log.exception("Final full eval failed")
-        logger.close()
+        try:
+            # Explicit end-of-training previews make the final and best checkpoint
+            # audible without relying on the periodic evaluation cadence.
+            if logger.writer is not None:
+                logger.log_audio_sample(
+                    state.step,
+                    model,
+                    val_loader,
+                    "last.pt",
+                    log_conditioning=True,
+                    z_scale=_scale_at(z_scheduler, state.step),
+                    noise_scale=_scale_at(noise_scheduler, state.step),
+                )
+                best_path = out_dir / "best.pt"
+                if best_path.exists():
+                    best_ckpt = torch.load(best_path, map_location=device, weights_only=True)
+                    model.load_state_dict(best_ckpt["model"])
+                    saved_scales = best_ckpt.get("render_scales")
+                    if isinstance(saved_scales, dict):
+                        best_z_scale = float(saved_scales["z_scale"])
+                        best_noise_scale = float(saved_scales["noise_scale"])
+                    else:
+                        # Legacy checkpoints have a step but no explicit scale metadata.
+                        best_z_scale = _scale_at(z_scheduler, best_ckpt["step"])
+                        best_noise_scale = _scale_at(noise_scheduler, best_ckpt["step"])
+                    logger.log_audio_sample(
+                        best_ckpt["step"],
+                        model,
+                        val_loader,
+                        "best.pt",
+                        log_component_rms=False,
+                        z_scale=best_z_scale,
+                        noise_scale=best_noise_scale,
+                    )
+        except Exception:  # noqa: BLE001 — never let audio previews mask training errors
+            log.exception("Final checkpoint audio logging failed")
+        finally:
+            logger.close()
     log.info("Training complete in %.1f min", (time.time() - start) / 60.0)
 
 

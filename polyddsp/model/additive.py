@@ -117,8 +117,8 @@ class AdditiveSynth(nn.Module):
     Output: audio (B, T_samples) where T_samples = T_frames * frame_hop
 
     Single per-voice amplitude path matches DDSP's `ddsp.synths.Harmonic`.
-    `MonoDecoder` emits one `amp_v` per voice; `harm_dist` and `noise_mags` come
-    from the same shared head — see `decoder.py`.
+    `VoiceDecoder` emits one `amp_v` and `harm_dist` per voice. Noise controls
+    may share that head or come from a separate global decoder.
 
     ## Block rendering
 
