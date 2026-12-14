@@ -4,7 +4,7 @@
 run:
   data_root: /path/to/datasets
   cache_root: ./data
-  pitch_cache_source: basic-pitch # basic-pitch | neutone-amt-streaming | neutone-amt-nonstreaming | ground-truth
+  pitch_cache_source: basic-pitch # basic-pitch | neutone-amt-streaming | neutone-amt-nonstreaming | ground-truth | swift-f0
   devices:
     guitarset: cuda:0
     gaps: cuda:0

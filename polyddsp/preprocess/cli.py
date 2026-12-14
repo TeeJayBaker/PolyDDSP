@@ -13,7 +13,7 @@ import torch
 from omegaconf import DictConfig
 from tqdm.auto import tqdm
 
-from polyddsp.preprocess import basic_pitch, ground_truth, neutone_amt
+from polyddsp.preprocess import basic_pitch, ground_truth, neutone_amt, swift_f0
 from polyddsp.preprocess.cache import cache_path_for, save_pitch_cache
 
 
@@ -44,11 +44,11 @@ def _transcription_backend(source: str) -> str:
         return "basic-pitch"
     if source in ("neutone-amt-streaming", "neutone-amt-nonstreaming"):
         return "neutone"
-    if source == "ground-truth":
-        return "ground-truth"
+    if source in ("ground-truth", "swift-f0"):
+        return source
     raise ValueError(
         "model must be basic-pitch, neutone-amt-streaming, or "
-        "neutone-amt-nonstreaming, or ground-truth"
+        "neutone-amt-nonstreaming, ground-truth, or swift-f0"
     )
 
 
@@ -59,7 +59,7 @@ def preprocess_options_from_cfg(cfg: DictConfig) -> PreprocessOptions:
     if device == "auto":
         device = (
             "cpu"
-            if backend == "ground-truth"
+            if backend in ("ground-truth", "swift-f0")
             else ("cuda" if torch.cuda.is_available() else "cpu")
         )
     options = PreprocessOptions(
@@ -102,6 +102,10 @@ def validate_preprocess_options(options: PreprocessOptions) -> None:
         raise ValueError("midi_glob must not be empty")
     if options.pitch_bend_range < 0:
         raise ValueError("pitch_bend_range must be nonnegative")
+    if options.backend == "swift-f0":
+        swift_f0.validate_grid(options.n_voices, options.sample_rate, options.hop)
+        if options.device != "cpu":
+            raise ValueError("swift-f0 uses CPU inference; set device=cpu (or device=auto on the CLI)")
     if options.parallel:
         try:
             parallel_device = torch.device(options.device)
@@ -124,6 +128,8 @@ def _load_pitch_model(options: PreprocessOptions, device: str, *, num_threads: i
         return load_basic_pitch().to(device)
     if options.backend == "ground-truth":
         return None
+    if options.backend == "swift-f0":
+        return swift_f0.load_model(num_threads=num_threads or 1)
     assert options.model_path is not None
     model = neutone_amt.load_model(options.model_path, device, num_threads=num_threads)
     neutone_amt.validate_source(model, options.pitch_cache_source)
@@ -141,6 +147,11 @@ def _precompute_file(audio_path: Path, options: PreprocessOptions, model, device
         return basic_pitch.precompute_one(
             audio_path, options.sample_rate, options.hop, options.n_voices, device,
             bp_model=model, **audio_options,
+        )
+    if options.backend == "swift-f0":
+        return swift_f0.precompute_one(
+            audio_path, options.sample_rate, options.hop, options.n_voices,
+            model=model, **audio_options,
         )
     if options.backend == "ground-truth":
         return ground_truth.precompute_one(
@@ -247,6 +258,8 @@ def run_preprocess(options: PreprocessOptions) -> int:
         suffix = neutone_amt.cache_suffix(
             options.pitch_cache_source, options.n_voices, options.sample_rate, options.hop,
         )
+    elif options.backend == "swift-f0":
+        suffix = swift_f0.cache_suffix(options.n_voices, options.sample_rate, options.hop)
     else:
         suffix = ground_truth.cache_suffix(options.n_voices, options.sample_rate, options.hop)
     print(

@@ -476,8 +476,8 @@ Pitch caches use one layout everywhere:
 data/<pitch-cache-source>/<experiment>/...
 ```
 
-The four independent source namespaces are `basic-pitch`,
-`neutone-amt-streaming`, `neutone-amt-nonstreaming`, and `ground-truth`.
+The independent source namespaces are `basic-pitch`,
+`neutone-amt-streaming`, `neutone-amt-nonstreaming`, `ground-truth`, and `swift-f0`.
 Preprocessing derives its output directory from `model` and the experiment;
 training derives the same directory from `run.pitch_cache_source`. Relative
 paths beneath the dataset root are preserved inside the experiment directory.
@@ -527,8 +527,8 @@ polyddsp-train experiment=guitarset run.pitch_cache_source=neutone-amt-nonstream
 Pass the same source override when evaluating. `run.pitch_cache_source` defaults
 to `basic-pitch` unless the local or experiment config selects another source;
 MIR-ST500 and JMemes select `ground-truth`. Selecting `neutone-amt-nonstreaming` uses the
-`neutone_nonstreaming_v6_sr16000_hop64` suffix for this configuration. All three
-options use the existing `cached_basic_pitch` model input, which reads the shared
+`neutone_nonstreaming_v6_sr16000_hop64` suffix for this configuration. All cache
+sources use the existing `cached_basic_pitch` model input, which reads the shared
 pitch/velocity tensor format. New caches also record their source internally;
 training rejects a cache whose recorded source disagrees with
 `pitch_cache_source`, while legacy caches without metadata remain readable.
@@ -556,6 +556,44 @@ bends (default full-scale range: `pitch_bend_range=2.0` semitones). Disable peda
 extension with `apply_sustain=false` when the MIDI note durations already include
 it.
 
+For monophonic audio, SwiftF0 can write continuous Hz estimates directly to the
+same cache format. Install its optional dependency and select the new source:
+
+```bash
+uv sync --extra swift
+polyddsp-preprocess experiment=mir-st500 model=swift-f0
+polyddsp-train experiment=mir-st500 run.pitch_cache_source=swift-f0
+```
+
+To cache an arbitrary folder of monophonic recordings:
+
+```bash
+polyddsp-preprocess experiment=mir-st500 model=swift-f0 \
+    data_root=/path/to/audio 'file_glob=**/*.wav' output_dir=/path/to/cache
+```
+
+This writes only `.f0.pt` files, mirroring the audio tree, for example
+`album/take.wav.swift_f0_v1_sr16000_hop64.f0.pt`. Each contains float32
+`pitch` and `velocity` tensors shaped `(1, frames)` plus source metadata.
+There is no MIDI conversion or rounding of pitches to notes. Predictions with
+confidence below 0.5 are inactive (`pitch=0`, `velocity=0`); active frames have
+`velocity=1`. The single-voice model derives loudness from the original audio.
+
+SwiftF0 runs on CPU with `sample_rate=16000`, `n_voices=1`, and a `hop` that
+divides 256. The default `hop=64` uses four shifted evaluations to obtain a
+model estimate every 4 ms. `hop=128` uses two passes (8 ms), and `hop=256` uses
+one (16 ms). Match the training model's `frame_hop` to the cache hop. Denser
+evaluation keeps the native model's analysis context; it does not guarantee
+equally fine onset timing. Small zero pads at recording boundaries complete
+each offset grid, and output is trimmed to the actual audio's full-frame count.
+
+The detector is reused across files; existing fresh caches are skipped. Use
+`parallel=true device=cpu` for the existing Memex worker path. Default output
+is `data/swift-f0/<experiment>`. If using custom input/output folders, also set
+`experiment.dataset.root`, `experiment.dataset.file_glob`, and
+`experiment.dataset.pitch_cache_root` to the matching values for training.
+Rebuild the affected caches when changing `min_freq` or `max_freq`.
+
 Set `parallel=true` to process files concurrently with
 [Memex](https://github.com/bgenchel/Memex). Without it, processing is sequential.
 Memex runs one file first to estimate memory needs, then chooses concurrency
@@ -580,11 +618,11 @@ compute.
   `file_glob`, `midi_glob`, and `n_voices` default to values from the
   selected experiment; each can also be overridden directly. Select the pitch
   model with `model=basic-pitch`, `model=neutone-amt-streaming`,
-  `model=neutone-amt-nonstreaming`, or `model=ground-truth`.
+  `model=neutone-amt-nonstreaming`, `model=ground-truth`, or `model=swift-f0`.
   Set `sample_rate` and `hop` to match the training model's
   `model.sr` and `model.frame_hop`, and match the voice count too. Training's
   `run.pitch_cache_source` selects which generated cache to read (one of those
-  same four names). Training and preprocessing both resolve
+  same source names). Training and preprocessing both resolve
   `run.cache_root/<source>/<experiment>` automatically.
 - Each cache is a per-file `.f0.pt` tensor file whose suffix identifies its
   source, voice count, sample rate, and hop. It is skipped if newer than its

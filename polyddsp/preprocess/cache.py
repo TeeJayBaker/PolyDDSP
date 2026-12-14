@@ -12,6 +12,7 @@ PITCH_CACHE_SOURCES = (
     "neutone-amt-streaming",
     "neutone-amt-nonstreaming",
     "ground-truth",
+    "swift-f0",
 )
 
 
@@ -82,7 +83,7 @@ def resolve_pitch_cache(
         return None, None, None
 
     # Local imports avoid a cycle: backends use this module to write caches.
-    from polyddsp.preprocess import basic_pitch, ground_truth, neutone_amt
+    from polyddsp.preprocess import basic_pitch, ground_truth, neutone_amt, swift_f0
 
     n_voices = cfg.experiment.get("dataset", {}).get(
         "pitch_cache_voices", cfg.experiment.model.n_voices,
@@ -93,4 +94,6 @@ def resolve_pitch_cache(
         return "basic-pitch", basic_pitch.cache_suffix(n_voices, sample_rate, hop), n_voices
     if source in ("neutone-amt-streaming", "neutone-amt-nonstreaming"):
         return source, neutone_amt.cache_suffix(source, n_voices, sample_rate, hop), n_voices
+    if source == "swift-f0":
+        return source, swift_f0.cache_suffix(n_voices, sample_rate, hop), n_voices
     return "ground-truth", ground_truth.cache_suffix(n_voices, sample_rate, hop), n_voices

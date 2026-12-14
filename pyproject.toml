@@ -32,6 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+swift = ["swift-f0==0.3.0"]
 midi = [
     "pyfluidsynth>=1.3.4,<2",
     "mido>=1.3.3,<2",
@@ -63,7 +64,13 @@ memex = { git = "https://github.com/bgenchel/Memex.git", rev = "65bb3f07e3a41b91
 [tool.uv]
 # laion-clap 1.1.7 declares numpy<2, but its inference path uses no removed
 # NumPy aliases and PolyDDSP's CLAP tests exercise that path under NumPy 2.
-override-dependencies = ["numpy>=2.0"]
+# SwiftF0 declares the CPU runtime unconditionally. Keep this project's
+# platform selection: onnxruntime-gpu already supplies the same Python module
+# on Linux x86-64, including the CPU provider used by SwiftF0.
+override-dependencies = [
+    "numpy>=2.0",
+    "onnxruntime>=1.21,<1.27; sys_platform != 'linux' or platform_machine != 'x86_64'",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu126"

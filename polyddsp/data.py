@@ -122,7 +122,7 @@ class RawAudioDataset(Dataset):
         clip_seconds: float = 4.0,
         seed: int = 0,
         file_glob: str = "**/*.wav",
-        pitch_cache_kind: Literal["basic-pitch", "neutone", "ground_truth"] | None = None,
+        pitch_cache_kind: str | None = None,
         pitch_cache_source: str | None = None,
         pitch_cache_suffix: str | None = None,
         pitch_cache_root: str | None = None,

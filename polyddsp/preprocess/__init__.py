@@ -29,6 +29,9 @@ from polyddsp.preprocess.neutone_amt import precompute_one as precompute_one_neu
 from polyddsp.preprocess.neutone_amt import source_for_model as neutone_amt_source
 from polyddsp.preprocess.neutone_amt import to_voices as neutone_amt_to_voices
 from polyddsp.preprocess.neutone_amt import validate_source as validate_neutone_amt_source
+from polyddsp.preprocess.swift_f0 import cache_suffix as swift_f0_cache_suffix
+from polyddsp.preprocess.swift_f0 import precompute_one as precompute_one_swift_f0
+from polyddsp.preprocess.swift_f0 import to_voices as swift_f0_to_voices
 
 __all__ = [
     "MIDI_VELOCITY_64",
@@ -49,10 +52,13 @@ __all__ = [
     "precompute_one_bp",
     "precompute_one_ground_truth",
     "precompute_one_neutone_amt",
+    "precompute_one_swift_f0",
     "preprocess_options_from_cfg",
     "pitch_cache_root_for",
     "resolve_pitch_cache",
     "run_preprocess",
+    "swift_f0_cache_suffix",
+    "swift_f0_to_voices",
     "validate_neutone_amt_source",
     "validate_preprocess_options",
 ]
