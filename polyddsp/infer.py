@@ -121,16 +121,29 @@ def load_run(
         )
 
     state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    # Load the run's own semantics before considering streaming compatibility.
+    # Causal/symmetric convolutions have identical parameter shapes.
+    from polyddsp.config import model_architecture, same_architecture
+    from polyddsp.model.variants import get_variant
+
+    cfg = OmegaConf.load(cfg_path)
+    architecture = model_architecture(cfg.model)
+    if isinstance(state, dict) and "architecture" in state and not same_architecture(state["architecture"], architecture):
+        raise ValueError("checkpoint architecture differs from saved config.yaml")
     if require_streaming:
+        if not get_variant(architecture["variant"]).supports_streaming:
+            raise ValueError(
+                "Nonstreaming model cannot be used with polyddsp-midi or streaming synthesis. "
+                "Select a streaming checkpoint; use polyddsp-infer for nonstreaming file rendering."
+            )
         version = state.get("streaming_version") if isinstance(state, dict) else None
         if type(version) is not int or version != PolyDDSP.STREAMING_VERSION:
             raise ValueError(
-                f"Checkpoint is not a verified streaming model (streaming_version={version!r}; "
+                f"Checkpoint is not a verified streaming model (variant={architecture['variant']!r}, streaming_version={version!r}; "
                 f"expected {PolyDDSP.STREAMING_VERSION}). Use a checkpoint saved by the current "
                 "streaming training code. Older unmarked checkpoints cannot be verified from weights alone."
             )
     # Deliberately unresolved: `run.name` may hold `${now:...}`, a Hydra-only resolver.
-    cfg = OmegaConf.load(cfg_path)
     model = PolyDDSP.from_cfg(cfg)
 
     z_scale, noise_scale = _checkpoint_render_scales(state, cfg)

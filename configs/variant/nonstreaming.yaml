@@ -1,0 +1,5 @@
+# @package _global_
+model:
+  variant: nonstreaming
+  refiner:
+    context: symmetric

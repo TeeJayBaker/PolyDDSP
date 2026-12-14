@@ -1,0 +1,4 @@
+# @package _global_
+# Compatibility alias; new run titles use the canonical nonstreaming spelling.
+defaults:
+  - nonstreaming

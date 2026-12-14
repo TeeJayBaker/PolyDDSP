@@ -172,7 +172,22 @@ def test_common_hparams_schema_includes_new_columns_without_an_extra_session(tmp
     tags = events.PluginTagToContent("hparams")
     assert hp_metadata.SESSION_START_INFO_TAG not in tags
     experiment = hp_metadata.parse_experiment_plugin_data(tags[hp_metadata.EXPERIMENT_TAG])
-    assert {"refiner", "correction_mode"} <= {info.name for info in experiment.hparam_infos}
+    assert {"refiner", "correction_mode", "model_variant", "refiner_type", "refiner_context"} <= {
+        info.name for info in experiment.hparam_infos
+    }
+
+
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+def test_tensorboard_records_resolved_variant_and_refiner_context(tmp_path, context):
+    cfg = _config()
+    cfg.model.variant = "nonstreaming"
+    cfg.model.refiner = {"enabled": True, "context": context}
+    TensorBoardLogger(cfg, tmp_path).close()
+    tags = _events(tmp_path).PluginTagToContent("hparams")
+    start = hp_metadata.parse_session_start_info_plugin_data(tags[hp_metadata.SESSION_START_INFO_TAG])
+    assert start.hparams["model_variant"].string_value == "nonstreaming"
+    assert start.hparams["refiner_type"].string_value == "unet"
+    assert start.hparams["refiner_context"].string_value == context
 
 
 class _AudioModel(torch.nn.Module):
@@ -367,6 +382,8 @@ def test_training_loop_writes_all_summary_types(tmp_path, monkeypatch):
 
     class TinyModel(torch.nn.Module):
         STREAMING_VERSION = training.PolyDDSP.STREAMING_VERSION
+        supports_streaming = True
+        architecture = training.model_architecture(cfg.model)
 
         def __init__(self):
             super().__init__()

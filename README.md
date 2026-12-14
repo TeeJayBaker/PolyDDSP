@@ -40,6 +40,55 @@ Key modules: `polyddsp/model/polyddsp.py` (top level), `decoder.py`,
 `additive.py`, `noise.py`, `reverb.py`, `z.py`, `loudness.py`,
 `note_extraction.py`, `voice_allocation.py`.
 
+### Streaming and non-streaming variants
+
+Both variants use the shared `PolyDDSP` orchestrator, audio analysis, decoder,
+and DSP modules. The small policy files in `polyddsp/model/variants/` define
+execution capabilities and default refiner context. Hydra presets in
+`configs/variant/` select the variant and set the context explicitly:
+
+| Preset | Default refiner context | Incremental playback |
+| --- | --- | --- |
+| `variant=streaming` (default) | `causal` | Supported |
+| `variant=nonstreaming` | `symmetric` (past and future) | Rejected |
+
+`variant=non_streaming` remains a compatibility alias. It selects the same
+preset and writes `nonstreaming` in new experiment titles and HParams.
+
+For example, train a non-streaming model with waveform refinement:
+
+```bash
+uv run polyddsp-train experiment=mir-st500 variant=nonstreaming model.refiner.enabled=true
+```
+
+For a comparison that changes execution policy without changing the refiner's
+computation, explicitly choose causal context:
+
+```bash
+uv run polyddsp-train experiment=mir-st500 variant=nonstreaming model.refiner.enabled=true model.refiner.context=causal
+```
+
+Refinement remains disabled by default in both presets. Both variants currently
+retain trailing loudness/MFCC analysis and per-frame z LayerNorm. Selecting
+non-streaming does not restore the old centered analysis or temporal
+normalization, add direct z conditioning, or enable diffusion.
+
+The refiner implementation is shared; context changes its temporal padding,
+with matching widths, kernels, and parameter shapes. Streaming requires causal
+context even if refinement is disabled; symmetric context has no live buffering
+policy. File rendering supports either context, including bounded-memory
+overlapping context for symmetric refinement.
+
+Run names include the variant and refiner context. Saved configs, checkpoint
+architecture metadata, and TensorBoard HParams retain the effective choices.
+Loading and resume validate those choices because matching weight shapes do
+not establish matching computation. Configs predating these fields retain
+streaming/causal behavior. Use separately trained checkpoints for context
+comparisons. MIDI playback and the streaming benchmark require streaming-model
+checkpoints, including when a non-streaming model uses causal refinement.
+
+### Incremental component interfaces
+
 The timbre encoder supports incremental inference with explicit per-stream state:
 
 ```python
@@ -546,8 +595,10 @@ compute.
   `configs/experiment/*.yaml`); any key can be overridden on the CLI, e.g.
   `train.batch_size=8`. Checkpoints, the resolved config, `log.jsonl` and metric
   summaries go to `$POLYDDSP_OUT_DIR/<run.name>/` (default: `outputs/<run.name>/`).
-  Default run names use `experiment_YYMMDDTHHmm_pitch-cache-source`, for example
-  `guitarset_260930T0915_neutone-amt-nonstreaming`.
+  Default run names use `experiment_variant_context_YYMMDDTHHmm_pitch-cache-source`,
+  for example `mir-st500_nonstreaming_symmetric_261202T0915_ground-truth`
+  or `guitarset_streaming_causal_261202T0915_basic-pitch`. The nonstreaming
+  variant is written as one word in experiment titles.
 
 Set `model.global_noise.enabled=true` to train one global noise decoder for the
 whole mixture. The voice decoder predicts only harmonic amplitude and
@@ -565,7 +616,7 @@ uv run polyddsp-train experiment=jmemes model.global_noise.enabled=true
 ```
 
 Default run folders gain a trailing `_global_noise`, e.g.
-`jmemes_261124T1200_ground-truth_global_noise`. Automatic resume (`run.fresh=false`)
+`jmemes_streaming_causal_261124T1200_ground-truth_global_noise`. Automatic resume (`run.fresh=false`)
 matches the selected noise architecture. File rendering and MIDI playback load
 the architecture from the run's saved config; both support the global noise
 decoder, including its separate recurrent state during streaming. This mode
@@ -581,25 +632,34 @@ reverb, and trains jointly with DDSP under the same reconstruction loss:
 ```yaml
 model:
   refiner:
+    type: unet
     enabled: true
     predict_residual: true
+    context: causal
 ```
 
-These are the defaults for new training configs. Set
+This opts into refinement; `enabled` defaults to `false`. Context defaults to
+`causal` for streaming and `symmetric` for non-streaming. Set
 `model.refiner.predict_residual=false` for direct waveform prediction
 instead of `audio + correction`, or `model.refiner.enabled=false` to
 bypass it. Saved configs without this block load the original architecture.
-Automatic resume matches enabled/residual/direct settings without adding them
-to run folder names.
+Automatic resume matches the model variant, refiner context, and
+enabled/residual/direct settings. Run names include variant and context.
 
-The network is a causal 1D U-Net with widths 16/32/64, two stride-2 encoder
+The network is a 1D U-Net with widths 16/32/64, two stride-2 encoder
 stages, dilated bottleneck blocks, and matching decoder stages with encoder
 skip connections. Depthwise convolutions reduce its cost. Upsampling holds the
-latest available feature; it does not wait for future samples. Streaming
+latest available feature. With causal convolution windows it does not wait
+for future samples. Streaming
 retains convolution history and stride/upsampling alignment across arbitrary
 callback boundaries. It emits one sample per input sample, with no extra
 lookahead, and also processes the requested reverb tail. CPU processing time
 still counts against the audio callback budget.
+Symmetric context instead centers the convolution windows and uses future
+audio. It supports full-clip training and file rendering. File rendering keeps
+past/future context around each chunk and trims the overlap on the global
+encoder stride grid, matching a full-clip pass without restarting at chunk
+edges. Symmetric context rejects incremental `stream()` calls.
 
 Residual mode initializes as an exact identity; direct mode has ordinary
 output initialization. Both are trained by comparing the final waveform to
@@ -621,7 +681,8 @@ Open `http://localhost:6006`. Each run writes events under
 
 Use **HParams → Table View** to compare and filter runs by dataset, pitch
 source, voices, z, reverb, noise mode, harmonic conditioning, warmup settings,
-correction-network mode, optimizer, learning rate, and model dimensions. The table includes the best
+model variant, refiner type/context, correction-network mode, optimizer,
+learning rate, and model dimensions. The table includes the best
 checkpoint's validation MSS, latest validation metrics, and the final pooled
 and validation-only FAD/CLAP FD. Missing metrics remain blank. The table uses
 the same runs and scalar series as the existing dashboards.

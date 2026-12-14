@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 from omegaconf import DictConfig
 
-from polyddsp.config import refiner_options, global_noise_options
+from polyddsp.config import model_architecture, refiner_context, refiner_options, global_noise_options
 from polyddsp.model.additive import AdditiveSynth
 from polyddsp.model.correction import CorrectionNetwork
 from polyddsp.model.decoder import GlobalNoiseDecoder, VoiceDecoder
@@ -15,6 +15,7 @@ from polyddsp.model.noise import FilteredNoise
 from polyddsp.model.pitch import PitchEncoder
 from polyddsp.model.reverb import Reverb
 from polyddsp.model.z import ZEncoder
+from polyddsp.model.variants import get_variant
 
 
 class PolyDDSP(nn.Module):
@@ -30,8 +31,8 @@ class PolyDDSP(nn.Module):
     and harmonics; a separate decoder predicts one noise spectrum per frame
     from mixture loudness, optional z, and (by default) summed harmonic
     amplitudes. Both paths share the reconstruction objective and reverb.
-    An optional causal waveform U-Net corrects the mixed output after reverb,
-    using either residual addition or direct waveform prediction.
+    An optional waveform U-Net corrects the mixed output after reverb. Variant
+    policy selects its default context; orchestration and analysis are shared.
     """
 
     # Version 1 uses trailing loudness/MFCC windows and per-frame z LayerNorm.
@@ -60,8 +61,25 @@ class PolyDDSP(nn.Module):
         global_noise_harmonic_conditioning: bool = True,
         correction_enabled: bool = False,
         correction_predict_residual: bool = True,
+        variant: str = "streaming",
+        correction_context: str | None = None,
     ) -> None:
         super().__init__()
+        self.variant = get_variant(variant)
+        self.correction_context = (
+            self.variant.default_refiner_context if correction_context is None else correction_context
+        )
+        self.variant.validate_context(self.correction_context)
+        self.architecture = model_architecture({
+            "variant": self.variant.name,
+            "global_noise": {
+                "enabled": global_noise, "harmonic_conditioning": global_noise_harmonic_conditioning,
+            },
+            "refiner": {
+                "enabled": correction_enabled, "predict_residual": correction_predict_residual,
+                "context": self.correction_context,
+            },
+        })
         self.sr = sr
         self.frame_hop = frame_hop
         self.n_voices = n_voices
@@ -124,7 +142,13 @@ class PolyDDSP(nn.Module):
             frame_hop=frame_hop, n_bands=noise_bands, window_size=noise_window
         )
         self.reverb = Reverb(reverb_len=reverb_len) if use_reverb else None
-        self.refiner = CorrectionNetwork(correction_predict_residual) if correction_enabled else None
+        self.refiner = CorrectionNetwork(
+            correction_predict_residual, context=self.correction_context,
+        ) if correction_enabled else None
+
+    @property
+    def supports_streaming(self) -> bool:
+        return self.variant.supports_streaming
 
     @classmethod
     def from_cfg(cls, cfg: DictConfig) -> "PolyDDSP":
@@ -153,6 +177,8 @@ class PolyDDSP(nn.Module):
             global_noise_harmonic_conditioning=harmonic_conditioning,
             correction_enabled=correction_enabled,
             correction_predict_residual=correction_residual,
+            variant=cfg.model.get("variant", "streaming"),
+            correction_context=refiner_context(cfg.model),
         )
 
     def _synthesise(
@@ -395,6 +421,9 @@ class PolyDDSP(nn.Module):
           LTI, so one FFT convolution over the whole dry signal is exactly a
           whole-file pass, whereas per-block reverb would truncate each block's
           3-second IR tail at the block boundary.
+        * **Refiner** carries convolution state for causal context, or uses
+          overlapping past/future context for symmetric non-streaming context.
+          Both rendering policies match the refiner's full-clip forward pass.
 
         `FilteredNoise` draws fresh uniform noise on every call, so with
         `use_noise=True` a render equals `forward` only statistically. With
@@ -497,16 +526,7 @@ class PolyDDSP(nn.Module):
 
         out = self.reverb(dry) if self.use_reverb else dry
         if self.refiner is not None:
-            # Keep activation memory bounded for long recordings, retaining
-            # the same causal state protocol used in live playback.
-            corrected = torch.empty_like(out)
-            correction_state = None
-            for start in range(0, out.shape[-1], chunk_frames * hop):
-                end = min(start + chunk_frames * hop, out.shape[-1])
-                corrected[:, start:end], correction_state = self.refiner.stream(
-                    out[:, start:end], correction_state,
-                )
-            out = corrected
+            out = self.refiner.render(out, chunk_samples=chunk_frames * hop)
         T_in = audio.shape[-1]
         if out.shape[-1] < T_in:
             out = torch.cat([out, out.new_zeros(B, T_in - out.shape[-1])], dim=-1)

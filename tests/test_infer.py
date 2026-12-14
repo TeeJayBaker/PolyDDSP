@@ -291,8 +291,12 @@ def test_render_uses_checkpoint_scales_and_allows_overrides(global_noise, correc
 
 
 @pytest.mark.parametrize("residual", [False, True])
-def test_corrected_render_matches_full_forward_across_blocks(residual):
-    model = _tiny_model(use_reverb=True, correction_enabled=True, correction_predict_residual=residual)
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+def test_corrected_render_matches_full_forward_across_blocks(residual, context):
+    model = _tiny_model(
+        use_reverb=True, correction_enabled=True, correction_predict_residual=residual,
+        variant="nonstreaming", correction_context=context,
+    )
     torch.nn.init.normal_(model.refiner.output.weight, std=0.05)
     audio, pitch, velocity = _cond(4096)
     with torch.no_grad():
@@ -321,6 +325,86 @@ def test_correction_checkpoint_restores_prediction_mode_and_audio(tmp_path, resi
         expected, _ = source(audio, pitch=pitch, velocity=velocity)
         actual, _ = loaded(audio, pitch=pitch, velocity=velocity)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+def test_non_streaming_checkpoint_round_trip_and_context_identity(tmp_path, context):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(variant="nonstreaming", correction_enabled=True, correction_context=context)
+    torch.nn.init.normal_(source.refiner.output.weight, std=0.05)
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "architecture": source.architecture, "streaming_version": None,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.model.variant = "nonstreaming"
+    cfg.model.refiner = {"enabled": True, "context": context}
+    OmegaConf.save(cfg, run / "config.yaml")
+    loaded, _ = load_run(run / "best.pt")
+    assert loaded.refiner.context == context
+    assert not loaded.supports_streaming
+    audio, pitch, velocity = _cond(1536)
+    with torch.no_grad():
+        expected, _ = source(audio, pitch=pitch, velocity=velocity)
+        actual, _ = loaded(audio, pitch=pitch, velocity=velocity)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="Nonstreaming model cannot be used"):
+        load_run(run / "best.pt", require_streaming=True)
+    # Changing padding preserves every weight shape, but must not silently
+    # reinterpret a checkpoint's trained computation.
+    cfg.model.refiner.context = "symmetric" if context == "causal" else "causal"
+    OmegaConf.save(cfg, run / "config.yaml")
+    with pytest.raises(ValueError, match="architecture differs"):
+        load_run(run / "best.pt")
+
+
+def test_non_streaming_variant_with_causal_context_matches_streaming_model():
+    from polyddsp.model.streaming import StreamingSynthesizer
+
+    streaming = _tiny_model(correction_enabled=True)
+    non_streaming = _tiny_model(
+        variant="nonstreaming", correction_enabled=True, correction_context="causal",
+    )
+    torch.nn.init.normal_(streaming.refiner.output.weight, std=0.05)
+    non_streaming.load_state_dict(streaming.state_dict())
+    audio, pitch, velocity = _cond(1536)
+    with torch.no_grad():
+        expected, _ = streaming(audio, pitch=pitch, velocity=velocity)
+        actual, _ = non_streaming(audio, pitch=pitch, velocity=velocity)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="nonstreaming model variant"):
+        StreamingSynthesizer.from_model(non_streaming)
+
+
+def test_non_streaming_variant_rejects_live_loading_even_with_old_streaming_marker(tmp_path):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(variant="nonstreaming")
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "streaming_version": PolyDDSP.STREAMING_VERSION,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.model.variant = "nonstreaming"
+    OmegaConf.save(cfg, run / "config.yaml")
+    with pytest.raises(ValueError, match="Nonstreaming model cannot be used"):
+        load_run(run / "best.pt", require_streaming=True)
+
+
+def test_previous_non_streaming_spelling_loads_existing_checkpoint(tmp_path):
+    from polyddsp.infer import load_run
+
+    source = _tiny_model(variant="nonstreaming", correction_enabled=True)
+    previous_architecture = {**source.architecture, "variant": "non_streaming"}
+    run = _write_run_dir(tmp_path, source, checkpoint={
+        "model": source.state_dict(), "architecture": previous_architecture, "streaming_version": None,
+    })
+    cfg = OmegaConf.load(run / "config.yaml")
+    cfg.model.variant = "non_streaming"
+    cfg.model.refiner = {"enabled": True, "context": "symmetric"}
+    OmegaConf.save(cfg, run / "config.yaml")
+    loaded, _ = load_run(run / "best.pt")
+    assert loaded.variant.name == "nonstreaming"
+    assert loaded.refiner.context == "symmetric"
 
 
 def test_decode_block_matches_voice_decoder() -> None:

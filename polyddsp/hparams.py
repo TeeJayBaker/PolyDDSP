@@ -13,7 +13,7 @@ from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 
-from polyddsp.config import refiner_options, global_noise_options
+from polyddsp.config import model_architecture, refiner_options, global_noise_options
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ _FIELDS = {
     "mlp_hidden": float, "harmonics": float, "precision": str,
     "git_commit": str, "git_dirty": bool,
     "refiner": bool, "correction_mode": str,
+    "model_variant": str, "refiner_type": str, "refiner_context": str,
 }
 _METRICS = {
     "hparams/best_val_mss": "Best checkpoint validation MSS",
@@ -64,6 +65,10 @@ def collect_hparams(cfg: DictConfig) -> dict:
     correction, residual = refiner_options(cfg.get("model", {}))
     values["refiner"] = correction
     values["correction_mode"] = "disabled" if not correction else "residual" if residual else "direct"
+    architecture = model_architecture(cfg.get("model", {}))
+    values["model_variant"] = architecture["variant"]
+    values["refiner_type"] = architecture["refiner"]["type"]
+    values["refiner_context"] = architecture["refiner"]["context"]
     return {key: value for key, value in values.items() if value is not None}
 
 

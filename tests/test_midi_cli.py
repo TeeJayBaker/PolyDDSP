@@ -76,6 +76,35 @@ def test_streaming_rejection_is_clean_and_precedes_playback(monkeypatch, capsys)
     assert "not a verified streaming model" in error and "Traceback" not in error
 
 
+@pytest.mark.parametrize("variant", ["nonstreaming", "non_streaming"])
+@pytest.mark.parametrize("context,enabled", [("causal", False), ("causal", True), ("symmetric", True)])
+def test_midi_cli_rejects_nonstreaming_checkpoint_before_loading_assets(
+    tmp_path, monkeypatch, capsys, variant, context, enabled,
+):
+    import torch
+    from omegaconf import OmegaConf
+    from polyddsp.midi_instrument._cli import make_instrument
+
+    checkpoint = tmp_path / "best.pt"
+    # Even a stale streaming marker must not allow a nonstreaming variant.
+    torch.save({"model": {}, "streaming_version": 1}, checkpoint)
+    OmegaConf.save(OmegaConf.create({"model": {
+        "variant": variant, "refiner": {"context": context, "enabled": enabled},
+    }}), tmp_path / "config.yaml")
+    monkeypatch.setattr(live, "make_instrument", make_instrument)
+    monkeypatch.setattr(
+        "polyddsp.midi_instrument.renderer.FluidSynthRenderer",
+        lambda *a, **kw: pytest.fail("must reject before loading SoundFont"),
+    )
+    monkeypatch.setattr(live, "run_live", lambda *a, **kw: pytest.fail("must reject before playback"))
+    with pytest.raises(SystemExit) as error:
+        live.main([str(checkpoint), "--soundfont", "unused.sf2"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "Nonstreaming model cannot be used with polyddsp-midi" in message
+    assert "Traceback" not in message
+
+
 @pytest.mark.parametrize("trained_voices,voices,requested_threads,expected_threads", [
     (1, None, 0, 1), (1, 8, 0, 4), (2, 4, 0, 4), (1, 8, 1, 1),
 ])

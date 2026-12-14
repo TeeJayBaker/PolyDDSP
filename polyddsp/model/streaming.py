@@ -58,6 +58,8 @@ class StreamingSynthesizer(nn.Module):
         gate_inactive_noise: bool = False,
     ) -> None:
         super().__init__()
+        if refiner is not None and not refiner.supports_streaming:
+            raise ValueError("streaming synthesis requires causal refiner context")
         if decoder.n_harmonics != additive.n_harmonics:
             raise ValueError("decoder and harmonic synthesizer dimensions must match")
         if noise_synth is not None and (
@@ -88,6 +90,8 @@ class StreamingSynthesizer(nn.Module):
         gate_inactive_noise: bool = False,
     ) -> StreamingSynthesizer:
         """Reuse a loaded model's trained synthesis modules and checkpoint scales."""
+        if not model.supports_streaming:
+            raise ValueError("nonstreaming model variant does not support streaming synthesis")
         return cls(
             model.decoder, model.additive,
             model.noise_synth if model.use_noise else None,

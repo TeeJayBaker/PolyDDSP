@@ -18,7 +18,7 @@ from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, ExponentialLR
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from polyddsp.config import refiner_options, global_noise_options
+from polyddsp.config import model_architecture, same_architecture, global_noise_options
 from polyddsp.data import RawAudioDataset
 from polyddsp.hparams import start_run_metadata
 from polyddsp.losses import MultiScaleSpectral
@@ -157,7 +157,7 @@ class TrainState:
         parent = Path(cfg.run.out_dir).parent
         prefix = cfg.experiment.name + "_"
         suffix = "_" + cfg.experiment.dataset.pitch_cache_source
-        global_noise, conditioning = global_noise_options(cfg.model)
+        global_noise, _ = global_noise_options(cfg.model)
         if global_noise:
             suffix += "_global_noise"
         if parent.exists():
@@ -168,15 +168,14 @@ class TrainState:
             # Names are identifiers; architecture choices live in saved config.
             # Residual/direct correction share weight shapes, so name or shape
             # checks alone cannot safely distinguish their checkpoints.
-            correction = refiner_options(cfg.model)
+            architecture = model_architecture(cfg.model)
             matches = []
             for candidate in candidates:
                 saved_path = candidate / "config.yaml"
                 if not saved_path.exists():
                     continue
                 saved = OmegaConf.load(saved_path).model
-                if (global_noise_options(saved) == (global_noise, conditioning)
-                        and refiner_options(saved) == correction):
+                if model_architecture(saved) == architecture:
                     matches.append(candidate)
             candidates = matches
             if candidates:
@@ -197,9 +196,12 @@ class TrainState:
         state = cls()
         if last.exists():
             saved_path = out_dir / "config.yaml"
-            if saved_path.exists() and refiner_options(OmegaConf.load(saved_path).model) != refiner_options(cfg.model):
-                raise ValueError("checkpoint refiner settings differ; use matching settings or a new run.out_dir")
+            architecture = model_architecture(cfg.model)
+            if saved_path.exists() and model_architecture(OmegaConf.load(saved_path).model) != architecture:
+                raise ValueError("checkpoint model variant or refiner settings differ; use matching settings or a new run.out_dir")
             ckpt = torch.load(last, map_location="cpu", weights_only=True)
+            if "architecture" in ckpt and not same_architecture(ckpt["architecture"], architecture):
+                raise ValueError("checkpoint architecture differs from the requested model configuration")
             model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["opt"])
             sched.load_state_dict(ckpt["sched"])
@@ -223,7 +225,8 @@ class TrainState:
         torch.save(
             {
                 "model": model.state_dict(),
-                "streaming_version": model.STREAMING_VERSION,
+                "streaming_version": model.STREAMING_VERSION if model.supports_streaming else None,
+                "architecture": model.architecture,
                 "opt": opt.state_dict(),
                 "sched": sched.state_dict(),
                 "step": self.step,

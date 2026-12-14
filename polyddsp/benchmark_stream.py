@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> None:
     if min(args.block_frames, args.threads, args.iterations) < 1 or args.warmup < 0:
         parser.error("block-frames, threads, and iterations must be positive; warmup must be nonnegative")
     torch.set_num_threads(args.threads)
-    model, _ = load_run(args.ckpt, args.device)
+    model, _ = load_run(args.ckpt, args.device, require_streaming=True)
     synth = StreamingSynthesizer.from_model(model, noise_seed=0).eval()
     frames = args.block_frames
     notes = torch.linspace(48.0, 72.0, model.n_voices, device=args.device)

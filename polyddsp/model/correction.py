@@ -1,4 +1,4 @@
-"""Causal waveform U-Net with sample-aligned, bounded streaming state."""
+"""Waveform U-Net with explicit causal or symmetric temporal context."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,21 +29,25 @@ class CorrectionState:
     decoders: tuple[ConvState, ...]
 
 
-class _CausalConv(nn.Module):
+class _TemporalConv(nn.Module):
     def __init__(
         self, inputs: int, outputs: int, kernel_size: int = 7, *,
-        stride: int = 1, dilation: int = 1, groups: int = 1,
+        stride: int = 1, dilation: int = 1, groups: int = 1, context: str = "causal",
     ) -> None:
         super().__init__()
         self.history_size = dilation * (kernel_size - 1)
+        self.context = context
         self.conv = nn.Conv1d(inputs, outputs, kernel_size, stride=stride, dilation=dilation, groups=groups)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[-1] == 0:
             return x.new_empty(x.shape[0], self.conv.out_channels, 0)
-        return self.conv(F.pad(x, (self.history_size, 0)))
+        left = self.history_size if self.context == "causal" else self.history_size // 2
+        return self.conv(F.pad(x, (left, self.history_size - left)))
 
     def stream(self, x: torch.Tensor, state: ConvState | None = None) -> tuple[torch.Tensor, ConvState]:
+        if self.context != "causal":
+            raise ValueError("symmetric refiner context requires non-streaming rendering")
         batch, channels, count = x.shape
         stride = self.conv.stride[0]
         if state is None:
@@ -68,9 +72,13 @@ class _CausalConv(nn.Module):
 
 
 class _SeparableBlock(nn.Module):
-    def __init__(self, inputs: int, outputs: int, *, stride: int = 1, dilation: int = 1) -> None:
+    def __init__(
+        self, inputs: int, outputs: int, *, stride: int = 1, dilation: int = 1, context: str = "causal",
+    ) -> None:
         super().__init__()
-        self.temporal = _CausalConv(inputs, inputs, stride=stride, dilation=dilation, groups=inputs)
+        self.temporal = _TemporalConv(
+            inputs, inputs, stride=stride, dilation=dilation, groups=inputs, context=context,
+        )
         self.project = nn.Conv1d(inputs, outputs, 1)
         self.activation = nn.LeakyReLU(0.2)
 
@@ -120,40 +128,97 @@ class CorrectionNetwork(nn.Module):
     Default widths are 16/32/64 with two stride-2 encoder stages, five dilated
     bottleneck blocks (1/2/4/8/16), and two decoder stages with concatenated
     encoder skips. Depthwise temporal convolutions limit compute. Activations
-    are LeakyReLU(0.2); there is no normalization over time or future context.
+    are LeakyReLU(0.2); there is no normalization over time. Context selects
+    trailing (causal) or centered (symmetric) convolution windows. Both choices
+    have the same parameters and preserve the input length.
 
-    Upsampling holds the latest available coarse feature instead of looking
-    ahead. Together with full-rate skips this emits exactly one output sample
-    per input sample, including short/odd callbacks, with no added lookahead.
-    All history is caller-owned. No mutable per-stream buffers live in weights.
+    Upsampling holds each coarse feature for two fine samples. In causal mode,
+    together with full-rate skips this emits exactly one output sample per input
+    sample, including short/odd callbacks, with no added lookahead. All history
+    is caller-owned. No mutable per-stream buffers live in weights. Symmetric
+    mode uses future input and is available through forward/render only.
 
     predict_residual selects x + U(x) versus U(x). Residual mode initializes
     its final projection to zero for an exact initial identity. Direct mode
     uses a learned, unconstrained signed waveform output with normal init.
     """
 
-    def __init__(self, predict_residual: bool = True, channels: int = 16) -> None:
+    def __init__(self, predict_residual: bool = True, channels: int = 16, *, context: str = "causal") -> None:
         super().__init__()
         if channels < 1:
             raise ValueError("correction channels must be positive")
+        if context not in ("causal", "symmetric"):
+            raise ValueError("refiner context must be causal or symmetric")
+        self.context = context
         self.predict_residual = predict_residual
-        self.stem = _CausalConv(1, channels)
+        self.stem = _TemporalConv(1, channels, context=context)
         self.activation = nn.LeakyReLU(0.2)
         self.encoders = nn.ModuleList([
-            _SeparableBlock(channels, 2 * channels, stride=2),
-            _SeparableBlock(2 * channels, 4 * channels, stride=2),
+            _SeparableBlock(channels, 2 * channels, stride=2, context=context),
+            _SeparableBlock(2 * channels, 4 * channels, stride=2, context=context),
         ])
         self.bottleneck = nn.ModuleList([
-            _SeparableBlock(4 * channels, 4 * channels, dilation=d) for d in (1, 2, 4, 8, 16)
+            _SeparableBlock(4 * channels, 4 * channels, dilation=d, context=context) for d in (1, 2, 4, 8, 16)
         ])
         self.decoders = nn.ModuleList([
-            _SeparableBlock(6 * channels, 2 * channels),
-            _SeparableBlock(3 * channels, channels),
+            _SeparableBlock(6 * channels, 2 * channels, context=context),
+            _SeparableBlock(3 * channels, channels, context=context),
         ])
         self.output = nn.Conv1d(channels, 1, 1)
         nn.init.zeros_(self.output.bias)
         if predict_residual:
             nn.init.zeros_(self.output.weight)
+
+    @property
+    def supports_streaming(self) -> bool:
+        return self.context == "causal"
+
+    @property
+    def _render_halo(self) -> int:
+        """Conservative receptive-field bound, rounded onto the encoder lattice.
+
+        Include the hold upsampler's possible left shift. Bounding both sides
+        by the whole receptive span avoids relying on a hand-tuned crop margin.
+        """
+        span, jump = self.stem.history_size, 1
+        for block in self.encoders:
+            span += block.temporal.history_size * jump
+            jump *= block.temporal.conv.stride[0]
+        alignment = jump
+        for block in self.bottleneck:
+            span += block.temporal.history_size * jump
+        for block in self.decoders:
+            jump //= 2
+            span += (block.temporal.history_size + 1) * jump
+        return ((span + alignment - 1) // alignment) * alignment
+
+    @torch.no_grad()
+    def render(self, audio: torch.Tensor, *, chunk_samples: int) -> torch.Tensor:
+        """Bound activation memory while matching full-clip forward processing.
+
+        Causal context carries state. Symmetric context recomputes a surrounding
+        halo and keeps only the core. Slice starts stay on the global stride
+        lattice, including when the requested core size is odd. At recording
+        boundaries, let each layer apply its own padding just as forward does.
+        """
+        self._validate(audio)
+        if chunk_samples < 1:
+            raise ValueError("chunk_samples must be positive")
+        output = torch.empty_like(audio)
+        state = None
+        alignment = 2 ** len(self.encoders)
+        halo = self._render_halo
+        for start in range(0, audio.shape[-1], chunk_samples):
+            end = min(start + chunk_samples, audio.shape[-1])
+            if self.supports_streaming:
+                output[:, start:end], state = self.stream(audio[:, start:end], state)
+            else:
+                left = max(0, start - halo)
+                left -= left % alignment
+                right = min(audio.shape[-1], end + halo)
+                block = self(audio[:, left:right])
+                output[:, start:end] = block[:, start - left:end - left]
+        return output
 
     def _validate(self, audio: torch.Tensor) -> None:
         if audio.ndim != 2:
@@ -187,6 +252,8 @@ class CorrectionNetwork(nn.Module):
         None resets a stream. Empty calls are accepted. There is no pending
         output to flush: feed any upstream reverb tail before discarding state.
         """
+        if not self.supports_streaming:
+            raise ValueError("symmetric refiner context requires non-streaming rendering")
         self._validate(audio)
         if state is not None and (
             len(state.encoders) != len(self.encoders) or len(state.bottleneck) != len(self.bottleneck)

@@ -1,5 +1,6 @@
 defaults:
   - _self_
+  - variant: streaming
   - optional local: default
   - experiment: guitarset
   - override hydra/job_logging: stdout
@@ -8,7 +9,7 @@ ckpt: null  # set on the eval CLI: `ckpt=outputs/<run>/best.pt`
 device: ${oc.select:run.devices.${experiment.name},auto} # auto | cpu | cuda | cuda:N
 
 run:
-  name: ${experiment.name}_${now:%y%m%dT%H%M}_${experiment.dataset.pitch_cache_source}${oc.select:run.noise_suffixes.${model.global_noise.enabled}}
+  name: ${experiment.name}_${model.variant}_${model.refiner.context}_${now:%y%m%dT%H%M}_${experiment.dataset.pitch_cache_source}${oc.select:run.noise_suffixes.${model.global_noise.enabled}}
   # OmegaConf interpolates boolean resolver arguments as True / False.
   noise_suffixes:
     "False": ""
@@ -53,6 +54,7 @@ model:
   mlp_hidden: 512
   mlp_layers: 3
   refiner:
+    type: unet
     enabled: false
     predict_residual: true
 

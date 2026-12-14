@@ -8,9 +8,9 @@ import torch
 from polyddsp.model.correction import CorrectionNetwork
 
 
-def _network(residual=True):
+def _network(residual=True, context="causal"):
     torch.manual_seed(173)
-    network = CorrectionNetwork(predict_residual=residual, channels=4).eval()
+    network = CorrectionNetwork(predict_residual=residual, channels=4, context=context).eval()
     # Exercise a non-identity learned correction in every parity/causality test.
     torch.nn.init.normal_(network.output.weight, std=0.1)
     return network
@@ -90,8 +90,9 @@ def test_stream_state_is_bounded_independent_and_resettable():
 
 
 @pytest.mark.parametrize("residual", [False, True])
-def test_all_layers_receive_training_gradients(residual):
-    network = CorrectionNetwork(predict_residual=residual, channels=4)
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+def test_all_layers_receive_training_gradients(residual, context):
+    network = CorrectionNetwork(predict_residual=residual, channels=4, context=context)
     optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
     audio = torch.randn(2, 257)
     target = torch.randn_like(audio)
@@ -104,3 +105,39 @@ def test_all_layers_receive_training_gradients(residual):
         assert parameter.grad is not None, name
         assert torch.isfinite(parameter.grad).all(), name
         assert parameter.grad.abs().sum() > 0, name
+
+
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("length,chunk_samples", [(19, 1), (2053, 17), (4099, 257), (1301, 5000)])
+def test_symmetric_render_matches_full_waveform_across_chunk_edges(residual, length, chunk_samples):
+    network = _network(residual, context="symmetric")
+    audio = torch.randn(2, length)
+    with torch.no_grad():
+        expected = network(audio)
+    actual = network.render(audio, chunk_samples=chunk_samples)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+    assert network.render(audio[:, :0], chunk_samples=chunk_samples).shape == (2, 0)
+
+
+def test_symmetric_context_uses_future_samples_and_rejects_incremental_calls():
+    network = _network(False, context="symmetric")
+    audio = torch.randn(2, 513)
+    changed = audio.clone()
+    changed[:, 67:] = torch.randn_like(changed[:, 67:]) * 10
+    with torch.no_grad():
+        before = network(audio)
+        after = network(changed)
+    assert (before[:, :67] - after[:, :67]).abs().max() > 1e-5
+    assert not network.supports_streaming
+    with pytest.raises(ValueError, match="non-streaming"):
+        network.stream(audio)
+
+
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+@pytest.mark.parametrize("length", [0, 1, 2, 3, 7])
+def test_refiner_context_preserves_short_and_odd_lengths(context, length):
+    network = _network(context=context)
+    audio = torch.randn(2, length)
+    with torch.no_grad():
+        assert network(audio).shape == audio.shape
+    torch.testing.assert_close(network.render(audio, chunk_samples=3), network(audio))

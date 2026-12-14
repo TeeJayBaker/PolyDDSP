@@ -65,6 +65,7 @@ def test_checkpoint_stores_render_scales(tmp_path: Path) -> None:
     saved = torch.load(path, map_location="cpu", weights_only=True)
     assert saved["step"] == 8_500
     assert saved["streaming_version"] == PolyDDSP.STREAMING_VERSION
+    assert saved["architecture"] == model.architecture
     assert saved["render_scales"] == {"z_scale": 0.5, "noise_scale": 0.5}
 
 
@@ -151,7 +152,7 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
         OmegaConf.save(
             OmegaConf.create({"model": {
                 "global_noise": {"enabled": global_noise, "harmonic_conditioning": True},
-                "refiner": {"enabled": True, "predict_residual": True},
+                "refiner": {"enabled": False, "predict_residual": True},
             }}),
             folder / "config.yaml",
         )
@@ -162,7 +163,7 @@ def test_run_name_and_resume_match_noise_architecture(tmp_path, global_noise):
         legacy.mkdir()
         OmegaConf.save(OmegaConf.create({"model": {
             "global_noise": True,
-            "refiner": {"enabled": True, "predict_residual": True},
+            "refiner": {"enabled": False, "predict_residual": True},
         }}), legacy / "config.yaml")
         assert TrainState.out_dir_for(cfg) == tmp_path / ("jmemes_261122T1200" + expected_suffix)
         cfg.model.global_noise.harmonic_conditioning = False
@@ -202,11 +203,13 @@ def test_resume_rejects_same_shape_but_different_correction_mode(tmp_path):
 
 
 @pytest.mark.parametrize("residual", [False, True])
-def test_train_step_updates_correction_and_ddsp(residual):
+@pytest.mark.parametrize("context", ["causal", "symmetric"])
+def test_train_step_updates_correction_and_ddsp(residual, context):
     model = PolyDDSP(
         n_harmonics=4, gru_hidden=16, mlp_hidden=16, mlp_layers=1,
         use_noise=False, use_reverb=False, pitch_source="cached_basic_pitch",
         correction_enabled=True, correction_predict_residual=residual,
+        variant="nonstreaming", correction_context=context,
     )
     batch = {"audio": torch.randn(1, 2048) * 0.1,
              "pitch": torch.full((1, 1, 32), 220.0), "velocity": torch.ones(1, 1, 32)}
@@ -216,3 +219,60 @@ def test_train_step_updates_correction_and_ddsp(residual):
         assert torch.isfinite(loss)
     assert model.refiner.stem.conv.weight.grad.abs().sum() > 0
     assert model.decoder.head.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("variant,context", [
+    ("streaming", "causal"), ("nonstreaming", "causal"), ("nonstreaming", "symmetric"),
+])
+def test_automatic_resume_matches_variant_and_refiner_context(tmp_path, variant, context):
+    cfg = OmegaConf.create({
+        "run": {"fresh": False, "out_dir": str(tmp_path / "test_new_basic-pitch")},
+        "experiment": {"name": "test", "dataset": {"pitch_cache_source": "basic-pitch"}},
+        "model": {"variant": variant, "refiner": {"enabled": True, "context": context}},
+    })
+    for index, (name, candidate_context) in enumerate([
+        ("streaming", "causal"), ("nonstreaming", "causal"), ("nonstreaming", "symmetric"),
+    ]):
+        folder = tmp_path / f"test_{index}_basic-pitch"
+        folder.mkdir()
+        saved = OmegaConf.create({"model": {
+            "variant": name, "refiner": {"enabled": True, "context": candidate_context},
+        }})
+        OmegaConf.save(saved, folder / "config.yaml")
+        if (name, candidate_context) == (variant, context):
+            expected = folder
+    assert TrainState.out_dir_for(cfg) == expected
+
+
+def test_resume_rejects_context_change_and_checkpoint_config_disagreement(tmp_path):
+    from polyddsp.config import model_architecture
+
+    cfg = OmegaConf.create({
+        "run": {"fresh": True, "out_dir": str(tmp_path)},
+        "model": {"variant": "nonstreaming", "refiner": {"enabled": True, "context": "causal"}},
+    })
+    checkpoint_architecture = model_architecture(cfg.model)
+    OmegaConf.save(cfg, tmp_path / "config.yaml")
+    torch.save({"architecture": checkpoint_architecture}, tmp_path / "last.pt")
+    cfg.model.refiner.context = "symmetric"
+    with pytest.raises(ValueError, match="refiner settings differ"):
+        TrainState.resume_or_init(cfg, None, None, None)
+    OmegaConf.save(cfg, tmp_path / "config.yaml")
+    with pytest.raises(ValueError, match="architecture differs"):
+        TrainState.resume_or_init(cfg, None, None, None)
+
+
+def test_non_streaming_checkpoints_do_not_claim_streaming_support(tmp_path):
+    model = PolyDDSP(
+        n_harmonics=4, gru_hidden=8, mlp_hidden=8, mlp_layers=1,
+        use_noise=False, use_reverb=False, pitch_source="cached_basic_pitch",
+        variant="nonstreaming", correction_enabled=True,
+    )
+    optimizer = torch.optim.Adam(model.parameters())
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.99)
+    path = tmp_path / "checkpoint.pt"
+    TrainState().save(path, model, optimizer, scheduler, z_scale=1.0, noise_scale=1.0)
+    saved = torch.load(path, weights_only=True)
+    assert saved["streaming_version"] is None
+    assert saved["architecture"]["variant"] == "nonstreaming"
+    assert saved["architecture"]["refiner"]["context"] == "symmetric"
